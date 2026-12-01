@@ -83,6 +83,11 @@ else()
                   -Wsign-conversion
                   -Wstrict-prototypes
                   -Wmissing-prototypes)
+    if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
+        # libuv's Windows UV_ONCE_INIT initialises the INIT_ONCE union member
+        # without inner braces, so clang warns at every uv_once_t definition.
+        target_compile_options(taz_warnings INTERFACE -Wno-missing-braces)
+    endif()
     if(TAZ_WARNINGS_AS_ERRORS)
         target_compile_options(taz_warnings INTERFACE -Werror)
     endif()
@@ -328,15 +333,17 @@ target_include_directories(taz_core PUBLIC include)
 # own headers, so include order alone cannot prevent it.
 if(WIN32)
     target_compile_definitions(taz_core PUBLIC WIN32_LEAN_AND_MEAN)
+    # Library names are lowercase: llvm-mingw's import libraries are, and a
+    # Linux host's filesystem is case-sensitive. MSVC does not care.
     # GetNamedSecurityInfoW / LookupAccountSidW (handlers/file.c Windows
-    # owner lookup) live in Advapi32.lib.
-    target_link_libraries(taz_core PRIVATE Advapi32)
+    # owner lookup) live in the advapi32 import library.
+    target_link_libraries(taz_core PRIVATE advapi32)
     # CreateEnvironmentBlock/DestroyEnvironmentBlock (exec.c's token-aware
-    # env build) live in Userenv.lib.
-    target_link_libraries(taz_core PRIVATE Userenv)
+    # env build) live in the userenv import library.
+    target_link_libraries(taz_core PRIVATE userenv)
     # LsaConnectUntrusted/LsaLookupAuthenticationPackage/LsaLogonUser & co.
-    # (run_as_win32.c's S4U logon) live in Secur32.lib.
-    target_link_libraries(taz_core PRIVATE Secur32)
+    # (run_as_win32.c's S4U logon) live in the secur32 import library.
+    target_link_libraries(taz_core PRIVATE secur32)
 endif()
 # taz_warnings is PRIVATE so C-only flags (-Wstrict-prototypes) do not leak
 # to the C++ GoogleTest target that links taz_core.

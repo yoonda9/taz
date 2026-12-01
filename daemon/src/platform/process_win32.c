@@ -16,7 +16,12 @@
 #include "taz/error.h"
 #include "taz/fsutil.h"
 
-/* Note: Windows API typedefs (NTSTATUS, PROCESS_BASIC_INFORMATION,
+/* The process uptimes below subtract a start time from time(NULL), whose
+ * time_t is 32-bit (ending in 2038) on i686 msvcrt unless the C flags define
+ * _TIME_BITS=64, as the mingw profiles do; MSVC's time_t is 64-bit already. */
+_Static_assert(sizeof(time_t) == 8U, "time_t must be 64-bit on Windows");
+
+/* Note: Windows API typedefs (PROCESS_BASIC_INFORMATION,
  * UNICODE_STRING, PFN_NTQUERYINFORMATIONPROCESS) use their standard Windows
  * names intentionally to match the native API conventions and improve code
  * clarity when interfacing with Windows internals. Clang-tidy naming rules are
@@ -403,9 +408,9 @@ void taz_process_list_free(taz_process_list_t *list)
  * UTF-8 string or NULL on failure. */
 static char *win32_get_command_line(HANDLE h_process)
 {
-    /* clang-tidy: suppress identifier naming violations for Windows API
-     * typedefs */
-    typedef LONG NTSTATUS; /* NOLINT(readability-identifier-naming) */
+    /* NTSTATUS under a name of our own: libuv's uv/win.h (reached through
+     * uv.h) already declares NTSTATUS, which a local typedef would shadow. */
+    typedef LONG taz_ntstatus_t;
     typedef struct
     {
         USHORT Length;
@@ -415,7 +420,7 @@ static char *win32_get_command_line(HANDLE h_process)
 
     /* NOLINTBEGIN(readability-identifier-naming) - intentional Windows API
      * naming for the typedef name and its parameters. */
-    typedef NTSTATUS(WINAPI * PFN_NTQUERYINFORMATIONPROCESS)(
+    typedef taz_ntstatus_t(WINAPI * PFN_NTQUERYINFORMATIONPROCESS)(
         HANDLE ProcessHandle, ULONG ProcessInformationClass,
         PVOID ProcessInformation, ULONG ProcessInformationLength,
         PULONG ReturnLength);
@@ -430,9 +435,10 @@ static char *win32_get_command_line(HANDLE h_process)
     const ULONG process_command_line_information_class = 60UL;
     /* STATUS_INFO_LENGTH_MISMATCH: the probe call's expected "too small"
      * status, used to read back the required buffer size. */
-    const NTSTATUS status_info_length_mismatch = (NTSTATUS)0xC0000004L;
+    const taz_ntstatus_t status_info_length_mismatch =
+        (taz_ntstatus_t)0xC0000004L;
     HMODULE h_ntdll;
-    NTSTATUS status;
+    taz_ntstatus_t status;
     ULONG required_size = 0U;
     PVOID buffer = NULL;
     UNICODE_STRING *cmd_line;
