@@ -122,6 +122,11 @@ verify-release-bundle preset=release:
 
 # --- tests ------------------------------------------------------------------
 
+# Run a tazd.exe cross-built elsewhere (copied by `just win --with-build`) with --version
+# and check it names this checkout's version and commit; no build dependency
+smoke-prebuilt preset:
+    {{ dev }} smoke-prebuilt {{ preset }}
+
 # Run C unit tests (GoogleTest via ctest). Goes through dev.py so MSVC ASan
 # builds find the sanitizer runtime DLL in the MSVC bin directory.
 test-c preset=preset: (build preset)

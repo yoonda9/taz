@@ -12,6 +12,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -838,6 +839,7 @@ def _configure_tree(
     (build / "conan" / "conan_toolchain.cmake").write_text(toolchain)
     monkeypatch.setattr(dev, "cmd_deps", lambda _preset: None)
     monkeypatch.setattr(dev, "tool", lambda name: name)
+    monkeypatch.setattr(dev, "build_source", lambda: "abc clean")
     runs: list[list[str]] = []
 
     def fake_run(cmd: Sequence[Any], **_k: Any) -> int:
@@ -862,6 +864,7 @@ def test_configure_first_time_is_not_fresh_and_stamps(
     assert "--fresh" not in runs[0]
     assert runs[0][-2:] == ["--preset", "mingw-i686-release"]
     assert (build / _STAMP).read_text().strip() == _digest(build)
+    assert (build / dev.BUILD_SOURCE_FILE).read_text() == "abc clean\n"
 
 
 def test_configure_reuses_the_cache_while_the_toolchain_is_unchanged(
@@ -917,12 +920,47 @@ def test_configure_retries_fresh_after_a_failure(
     with pytest.raises(SystemExit):
         dev.cmd_configure("mingw-i686-release")
     assert (build / _STAMP).read_text().strip() == "pending"
+    if first:  # nothing configured yet, so nothing recorded
+        assert not (build / dev.BUILD_SOURCE_FILE).exists()
 
     (build / "conan" / "conan_toolchain.cmake").write_text("set(A 1)\n")
     monkeypatch.setattr(dev, "run", good_run)
     dev.cmd_configure("mingw-i686-release")
     assert runs[-1][-1] == "--fresh"
     assert (build / _STAMP).read_text().strip() == _digest(build)
+
+
+def _git(repo: Path, *args: str) -> str:
+    git = shutil.which("git")
+    assert git is not None, "git must be on PATH to run this test"
+    return subprocess.run(
+        [git, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_build_source_names_head_and_whether_daemon_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    assert dev.build_source() == "unknown"  # not a git checkout
+
+    (tmp_path / "daemon").mkdir()
+    (tmp_path / "daemon" / "main.c").write_text("int main(void) { return 0; }\n")
+    (tmp_path / "README").write_text("x\n")
+    _git(tmp_path, "init", "-q")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "x")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    assert dev.build_source() == f"{head} clean"
+
+    (tmp_path / "README").write_text("y\n")  # outside daemon/: still clean
+    assert dev.build_source() == f"{head} clean"
+    (tmp_path / "daemon" / "main.c").write_text("int main(void) { return 1; }\n")
+    assert dev.build_source() == f"{head} dirty"
 
 
 # --- export-in-deps: the libuv recipe is exported before install/lock --------
@@ -3775,6 +3813,95 @@ def test_ctest_still_runs_for_other_presets(
     assert ran == [["ctest", "--test-dir", "daemon/build/linux-debug"]]
 
 
+# --- smoke-prebuilt ----------------------------------------------------------
+
+
+def test_project_version_reads_the_real_cmakelists() -> None:
+    assert re.fullmatch(r"\d+\.\d+\.\d+", dev.project_version())
+
+
+def test_smoke_prebuilt_verdict() -> None:
+    v = dev.smoke_prebuilt_verdict
+    assert v("tazd 0.1.0 (06c7be2)\n", "0.1.0", "06c7be2") is None
+    assert v("tazd 0.1.0 (06c7be2)", "0.1.0", "06c7be2a") is None  # head longer
+    assert v("tazd 0.1.0 (06c7be2a)", "0.1.0", "06c7be2") is None  # binary longer
+    assert "checkout is at" in (v("tazd 0.1.0 (1234567)", "0.1.0", "06c7be2") or "")
+    assert "!=" in (v("tazd 0.2.0 (06c7be2)", "0.1.0", "06c7be2") or "")
+    assert "unexpected" in (v("garbage", "0.1.0", "06c7be2") or "")
+    assert "unexpected" in (v("", "0.1.0", "06c7be2") or "")
+    # Trailing text after the hash is not a version line.
+    assert "unexpected" in (v("tazd 0.1.0 (06c7be2) x", "0.1.0", "06c7be2") or "")
+    # too short to trust a prefix match
+    assert v("tazd 0.1.0 (06c)", "0.1.0", "06c7be2") is not None
+
+
+def _fake_exe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stdout: str, code: int = 0
+) -> list[list[str]]:
+    exe = tmp_path / "tazd.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    monkeypatch.setattr(dev, "daemon_binary", lambda _p: exe)
+    monkeypatch.setattr(dev, "project_version", lambda: "0.1.0")
+    monkeypatch.setattr(dev, "git_short_head", lambda: "06c7be2")
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, code, stdout, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    return calls
+
+
+def test_cmd_smoke_prebuilt_pass(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    calls = _fake_exe(monkeypatch, tmp_path, "tazd 0.1.0 (06c7be2)\n")
+    dev.cmd_smoke_prebuilt("mingw-i686-release")
+    out = capsys.readouterr().out
+    assert "tazd 0.1.0 (06c7be2)" in out
+    assert "smoke-prebuilt mingw-i686-release: pass" in out
+    assert calls == [[str(tmp_path / "tazd.exe"), "--version"]]
+
+
+def test_cmd_smoke_prebuilt_stale_hash_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_exe(monkeypatch, tmp_path, "tazd 0.1.0 (aaaaaaa)\n")
+    with pytest.raises(SystemExit, match="rebuild"):
+        dev.cmd_smoke_prebuilt("mingw-i686-release")
+
+
+def test_cmd_smoke_prebuilt_nonzero_exit_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _fake_exe(monkeypatch, tmp_path, "", code=3)
+    with pytest.raises(SystemExit, match="exited 3"):
+        dev.cmd_smoke_prebuilt("mingw-i686-release")
+
+
+def test_cmd_smoke_prebuilt_missing_binary(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    monkeypatch.setattr(dev, "daemon_binary", lambda _p: tmp_path / "nope.exe")
+    with pytest.raises(SystemExit, match="not found"):
+        dev.cmd_smoke_prebuilt("mingw-i686-release")
+
+
+def test_cmd_smoke_prebuilt_refuses_to_run_off_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _fake_exe(monkeypatch, tmp_path, "tazd 0.1.0 (06c7be2)\n")
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    with pytest.raises(SystemExit, match="just win --with-build mingw-i686-release"):
+        dev.cmd_smoke_prebuilt("mingw-i686-release")
+    assert calls == []
+
+
 # --- the new subcommands reach their functions --------------------------------
 
 
@@ -3785,16 +3912,19 @@ def test_main_dispatches_the_mingw_subcommands(
     monkeypatch.setattr(
         dev, "cmd_mingw_toolchain", lambda **kw: seen.append(("toolchain", kw))
     )
+    monkeypatch.setattr(dev, "cmd_smoke_prebuilt", lambda p: seen.append(("smoke", p)))
     monkeypatch.setattr(dev, "cmd_libuv_imports", lambda v: seen.append(("nm", v)))
 
     dev.main(["mingw-toolchain", "--print-key"])
     dev.main(["mingw-toolchain", "--print"])
+    dev.main(["smoke-prebuilt", "mingw-x86_64-release"])
     # No argparse choices: a mingw preset is a valid libuv-imports argument.
     dev.main(["libuv-imports", "mingw-i686-release"])
 
     assert seen == [
         ("toolchain", {"print_only": False, "print_key": True}),
         ("toolchain", {"print_only": True, "print_key": False}),
+        ("smoke", "mingw-x86_64-release"),
         ("nm", "mingw-i686-release"),
     ]
 
@@ -3826,3 +3956,9 @@ def test_justfile_test_c_goes_through_dev_py_ctest() -> None:
 def test_justfile_mingw_toolchain_passes_its_flags() -> None:
     planned = _just_dry_run("mingw-toolchain", "--print-key")
     assert "dev.py mingw-toolchain --print-key" in planned
+
+
+def test_justfile_smoke_prebuilt_has_no_build_dependency() -> None:
+    planned = _just_dry_run("smoke-prebuilt", "mingw-i686-release").strip()
+    assert planned.endswith("dev.py smoke-prebuilt mingw-i686-release")
+    assert "configure" not in planned and "conan" not in planned

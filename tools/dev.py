@@ -745,6 +745,28 @@ def cmd_lock_deps(preset: str) -> None:
     )
 
 
+# The commit a build tree was last configured from, and whether daemon/ had
+# uncommitted changes then: `<sha> clean|dirty`, or `unknown` outside git.
+# `just win --with-build` reads it to refuse a binary that is not HEAD's.
+BUILD_SOURCE_FILE = ".taz-source"
+
+
+def build_source() -> str:
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if head.returncode != 0:
+        return "unknown"
+    dirty = subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--", "daemon"], cwd=ROOT, check=False
+    ).returncode
+    return f"{head.stdout.strip()} {'dirty' if dirty else 'clean'}"
+
+
 def cmd_configure(preset: str) -> None:
     """`just deps`, then configure the preset, starting its cache over when
     Conan's generated toolchain changed since the last configure.
@@ -771,6 +793,7 @@ def cmd_configure(preset: str) -> None:
         stamp.write_text("pending\n")
     run(cmd)
     stamp.write_text(digest + "\n")
+    (build / BUILD_SOURCE_FILE).write_text(build_source() + "\n")
 
 
 def cmd_conan_cache_key(preset: str) -> None:
@@ -3550,6 +3573,78 @@ def cmd_verify_release_bundle(preset: str) -> None:
     print(f"verified {out_dir.relative_to(ROOT)}")
 
 
+# ---------------------------------------------------------------------------
+# smoke-prebuilt: run a cross-built tazd.exe where it can run (Windows)
+# ---------------------------------------------------------------------------
+def project_version() -> str:
+    """The daemon's version, as `project(... VERSION x.y.z ...)` declares it."""
+    text = (ROOT / "daemon" / "CMakeLists.txt").read_text(encoding="utf-8")
+    m = re.search(r"\bproject\s*\([^)]*?\bVERSION\s+(\d+(?:\.\d+)+)", text, re.S)
+    if m is None:
+        sys.exit("error: no project(... VERSION ...) in daemon/CMakeLists.txt")
+    return m.group(1)
+
+
+def git_short_head() -> str:
+    result = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        sys.exit("error: git rev-parse --short HEAD failed")
+    return result.stdout.strip()
+
+
+def smoke_prebuilt_verdict(output: str, version: str, head: str) -> str | None:
+    """None when `output` is `tazd <version> (<head>)`, else why it is not.
+
+    The hash compares by prefix (both at least 7 characters) because
+    `--short` lengthens on ambiguity; a different hash is a stale binary.
+    """
+    m = re.fullmatch(r"tazd (\S+) \(([0-9a-f]+)\)", output.strip())
+    if m is None:
+        return f"unexpected --version output: {output.strip()!r}"
+    if m.group(1) != version:
+        return f"version {m.group(1)} != {version}"
+    built = m.group(2)
+    if min(len(built), len(head)) < 7 or not (
+        built.startswith(head) or head.startswith(built)
+    ):
+        return f"binary built at {built}, checkout is at {head} (rebuild the preset)"
+    return None
+
+
+def cmd_smoke_prebuilt(preset: str) -> None:
+    if not IS_WINDOWS:
+        sys.exit(
+            "error: smoke-prebuilt runs a Windows tazd.exe; from here: "
+            f"just win --with-build {preset} smoke-prebuilt {preset}"
+        )
+    binary = daemon_binary(preset)
+    if not binary.exists():
+        sys.exit(f"error: {binary} not found (copy it with `just win --with-build`)")
+    try:
+        result = subprocess.run(
+            [str(binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"error: {binary} --version did not finish in 30 s")
+    output = result.stdout.strip()
+    print(output)
+    if result.returncode != 0:
+        sys.exit(f"error: {binary} --version exited {result.returncode}")
+    if why := smoke_prebuilt_verdict(output, project_version(), git_short_head()):
+        sys.exit(f"error: {why}")
+    print(f"smoke-prebuilt {preset}: pass")
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="dev.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -3621,6 +3716,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         "readelf static checks still run. For cross-built binaries this host "
         "cannot execute, e.g. aarch64 on x86_64.",
     )
+    p = sub.add_parser("smoke-prebuilt")
+    p.add_argument("preset")
     p = sub.add_parser("release-bundle")
     p.add_argument("preset")
     p = sub.add_parser("verify-release-bundle")
@@ -3694,6 +3791,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_clean()
         case "verify-static":
             cmd_verify_static(args.preset, smoke=not args.no_smoke)
+        case "smoke-prebuilt":
+            cmd_smoke_prebuilt(args.preset)
         case "release-bundle":
             cmd_release_bundle(args.preset)
         case "verify-release-bundle":

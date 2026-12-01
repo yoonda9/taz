@@ -6,13 +6,20 @@ C:\\taz checkout (see the template's Proxmox description). Code reaches it by
 `git send-pack` over SSH, never through a forge, so the VM needs no
 credentials.
 
-Usage: win.py COMMAND | RECIPE [ARGS...]
+Usage: win.py COMMAND | [--with-build PRESET] RECIPE [ARGS...]
     up               clone the template (if needed), start, wait for SSH
     ssh              interactive shell on the VM
     reset            destroy the VM and clone it again
     down             stop and destroy the VM
     RECIPE [ARGS]    push HEAD to the VM's C:\\taz, then run `just RECIPE ARGS`
                      there (`run RECIPE` if a recipe is named like a command)
+    --with-build PRESET   before RECIPE (or `run RECIPE`): after the push, also
+                     copy the tazd.exe that `just build PRESET` cross-built here
+                     (daemon/build/PRESET) to the same path in C:\\taz, e.g.
+                     `--with-build mingw-i686-release smoke-prebuilt
+                     mingw-i686-release`. The VM gets HEAD, so the tree must
+                     be a build of HEAD with daemon/ committed (`just
+                     configure` records what it was built from).
 
 Settings come from the environment, falling back to the repo's .env:
     PVE_URL, PVE_TOKEN_ID, PVE_TOKEN   Proxmox API host and token (required)
@@ -52,6 +59,12 @@ REMOTE_ENV = {
     "UV_LOCKED": "1",
     "TAZ_DAEMON": "daemon/build/windows-debug/tazd.exe",
 }
+# What `--with-build` copies out of daemon/build/PRESET (paths relative to it).
+BUILD_TREE_FILES = ("tazd.exe",)
+# Written by `just configure` (tools/dev.py's BUILD_SOURCE_FILE).
+BUILD_SOURCE_FILE = ".taz-source"
+# main()'s own commands; everything else is a recipe for the VM.
+LOCAL_COMMANDS = frozenset({"up", "ssh", "reset", "down"})
 WAIT_SECONDS = 600
 # `up` tags the clones it makes; `down` destroys nothing without this tag.
 CLONE_TAG = "win-clone"
@@ -283,11 +296,18 @@ def cmd_up(cfg: Config) -> str:
     return ip
 
 
+def has_uncommitted_changes() -> bool:
+    """Tracked files differ from HEAD (untracked files do not count)."""
+    return bool(
+        subprocess.run(
+            ["git", "diff", "--quiet", "HEAD"], cwd=ROOT, check=False
+        ).returncode
+    )
+
+
 def push_head(cfg: Config, ip: str) -> int:
     """Push HEAD to the VM's checked-out `main`, which updates C:\\taz in place."""
-    if subprocess.run(
-        ["git", "diff", "--quiet", "HEAD"], cwd=ROOT, check=False
-    ).returncode:
+    if has_uncommitted_changes():
         print(
             "warning: uncommitted changes are not pushed; the VM gets HEAD",
             file=sys.stderr,
@@ -312,9 +332,94 @@ def push_head(cfg: Config, ip: str) -> int:
     ).returncode
 
 
-def cmd_run(cfg: Config, args: Sequence[str]) -> int:
+def build_tree_dir(preset: str) -> Path:
+    return ROOT / "daemon" / "build" / preset
+
+
+def missing_build_files(preset: str) -> list[str]:
+    return [f for f in BUILD_TREE_FILES if not (build_tree_dir(preset) / f).is_file()]
+
+
+def git_head() -> str | None:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def build_tree_problem(preset: str) -> str | None:
+    """Why daemon/build/PRESET is not a build of HEAD to copy, or None.
+
+    `just configure` records `<sha> clean|dirty` in BUILD_SOURCE_FILE: the
+    commit and whether daemon/ had uncommitted changes. The VM gets HEAD, so
+    a binary built from anything else would be checked against the wrong
+    sources (and its --version names HEAD all the same when it was dirty).
+    """
+    tree = build_tree_dir(preset)
+    if not tree.is_dir():
+        return (
+            f"no daemon/build/{preset}: --with-build takes the preset that `just "
+            "build` cross-built here, then the recipe"
+        )
+    if missing := missing_build_files(preset):
+        return (
+            f"{', '.join(missing)} missing from daemon/build/{preset}; "
+            f"run `just build {preset}` first"
+        )
+    source = tree / BUILD_SOURCE_FILE
+    recorded = source.read_text().split() if source.is_file() else []
+    if len(recorded) != 2:
+        return (
+            f"daemon/build/{preset} does not record the commit it was built "
+            f"from; run `just build {preset}`"
+        )
+    sha, state = recorded
+    if state != "clean":
+        return (
+            f"daemon/build/{preset} was built with uncommitted changes under "
+            f"daemon/, but the VM gets HEAD: commit, then `just build {preset}`"
+        )
+    if sha != (head := git_head()):
+        return (
+            f"daemon/build/{preset} was built at {sha[:12]}, HEAD is "
+            f"{(head or 'unknown')[:12]}: run `just build {preset}`"
+        )
+    return None
+
+
+def put_build_tree(cfg: Config, ip: str, preset: str) -> int:
+    """Copy BUILD_TREE_FILES of a locally cross-built preset into C:\\taz."""
+    remote = f"{REMOTE_REPO}/daemon/build/{preset}"
+    # scp does not create the directory, and a fresh clone has no such preset.
+    command = f"New-Item -ItemType Directory -Force -Path {ps_quote(remote)} | Out-Null"
+    if ssh(cfg, ip, command) is None:
+        print(f"error: could not create {remote} on the VM", file=sys.stderr)
+        return 1
+    return subprocess.run(
+        [
+            "scp",
+            *ssh_options(cfg),
+            "-o",
+            "BatchMode=yes",
+            *(str(build_tree_dir(preset) / f) for f in BUILD_TREE_FILES),
+            f"{cfg.user}@{ip}:{remote}/",
+        ],
+        check=False,
+    ).returncode
+
+
+def cmd_run(cfg: Config, args: Sequence[str], with_build: str | None = None) -> int:
+    if with_build and (why := build_tree_problem(with_build)):
+        print(f"error: {why}", file=sys.stderr)
+        return 1
     ip = cmd_up(cfg)
     if code := push_head(cfg, ip):
+        return code
+    if with_build and (code := put_build_tree(cfg, ip, with_build)):
         return code
     exports = "; ".join(f"$env:{k}={ps_quote(v)}" for k, v in REMOTE_ENV.items())
     recipe = " ".join(ps_quote(a) for a in args)
@@ -372,6 +477,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not args or args[0] in {"-h", "--help"}:
         print(__doc__)
         return
+    with_build: str | None = None
+    if args[0].startswith("--with-build="):  # the `--opt=value` spelling
+        args = ["--with-build", args[0].partition("=")[2], *args[1:]]
+    if args[0] == "--with-build":
+        if len(args) < 3 or (args[2] == "run" and len(args) < 4):
+            sys.exit("usage: win.py --with-build PRESET RECIPE [ARGS...]")
+        with_build, args = args[1], args[2:]
+        if args[0] in {"-h", "--help"}:
+            print(__doc__)
+            return
+        if args[0] in LOCAL_COMMANDS:
+            sys.exit(f"error: --with-build goes with a recipe, not `{args[0]}`")
+    if any(a == "--with-build" or a.startswith("--with-build=") for a in args):
+        sys.exit("error: --with-build goes first: win.py --with-build PRESET RECIPE")
 
     cfg = load_config()
     match args[0]:
@@ -385,9 +504,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         case "down":
             cmd_down(cfg)
         case "run":
-            sys.exit(cmd_run(cfg, args[1:]))
+            sys.exit(cmd_run(cfg, args[1:], with_build))
         case _:
-            sys.exit(cmd_run(cfg, args))
+            sys.exit(cmd_run(cfg, args, with_build))
 
 
 if __name__ == "__main__":
