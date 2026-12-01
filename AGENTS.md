@@ -116,17 +116,30 @@ out/libuv-test/stock/results.json`, a flake the baseline shares is
   forced libs must also name none of the 12 SRW-lock, condition-variable and
   InitOnce functions (`LIBUV_LEGACY_SYNC_NAMES`) in their bytes, since the
   compile-time fallbacks replace them, and the stock lib must name all 12,
-  which shows the byte scan works.
+  which shows the byte scan works. On Linux, `just libuv-imports <mingw
+preset>` judges that preset's Conan-built `libuv.a` the same way as a legacy
+  lib, from `llvm-nm -u` (every undefined symbol, not only `__imp_` ones).
 - **Legacy presets:** `windows-legacy-debug` (`legacy_fallbacks=True`) and
   `windows-forced-legacy-debug` (also `force_legacy=True`) compose a partial
   profile after `windows-static`, so the pin flips for libuv only.
+- **`mingw-i686-release` / `mingw-x86_64-release`** are cross-built from Linux
+  with the pinned llvm-mingw (clang + lld, msvcrt), `legacy_fallbacks=True`
+  and each its own Conan home (`conan-mingw-<arch>`), on x86_64 Linux only.
+  Their package ids include the profile's flags and compiler paths, and `just
+configure` starts a tree's CMake cache over when Conan's generated toolchain
+  changes, so a profile edit reaches an existing build. Nothing on Linux runs
+  them: `just test-c` refuses, and `just win --with-build <preset>
+smoke-prebuilt <preset>` copies the preset's `tazd.exe` to the VM (only a
+  build of HEAD with `daemon/` committed) and checks its `--version` names
+  HEAD.
 - **`linux-musl-release` is isolated from every other Linux preset**: a
   complete host profile (`daemon/profiles/linux-musl`, not composed after
   `default`) pointed at the Bootlin musl toolchain, and its own Conan home
   (`tools/dev.py`'s `conan_env`) so its from-source packages never collide
   with the glibc ones in `~/.conan2`. Both live under `TAZ_CACHE_DIR`
   (default `~/.cache/taz`, never the repo or `/tmp`); `just musl-toolchain`
-  fetches and verifies the toolchain, and `just deps` does so on demand.
+  fetches and verifies the toolchain, and `just deps` does so on demand;
+  `just mingw-toolchain` does the same for llvm-mingw.
 - **Python tooling:** uv for env/deps, ruff for lint+format, mypy --strict.
 
 ## Linting & formatting
@@ -166,7 +179,9 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   fully static: no `INTERP`/`NEEDED` (readelf) or unexpected DLLs (dumpbin),
   no NSS calls in daemon sources, and on Linux a `FROM scratch` docker smoke
   run of `tazd --version`. Fails by design on a glibc preset such as
-  `linux-release`.
+  `linux-release`. On a mingw preset it reads the PE with the toolchain's
+  `llvm-readobj` instead: machine type, OS/subsystem stamp (5.0 i686, 5.2
+  x86_64) and a system-DLL-only import set; no docker smoke.
 
 ## CI
 
@@ -207,10 +222,13 @@ Every version is exact and bumped by hand (no update bot). Where each lives:
 | cppcheck on Windows           | `ci.yml` `CPPCHECK_VERSION` + `CPPCHECK_SHA256`               | same version as `mise.toml`              |
 | nanopb                        | submodule commit                                              | check out a tag in it, then `just proto` |
 | musl toolchain (Bootlin)      | `tools/dev.py` `MUSL_TOOLCHAINS[<arch>]` `name` + `sha256`    | edit each arch's row (see below)         |
+| llvm-mingw toolchain          | `tools/dev.py` `MINGW_TOOLCHAIN` release + `sha256`           | edit both (see below)                    |
 
 A musl toolchain bump also updates `compiler.version` in all three
 `daemon/profiles/linux-musl{,-i686,-aarch64}` profiles and the musl section of
-`THIRD_PARTY_NOTICES`.
+`THIRD_PARTY_NOTICES`. An llvm-mingw bump also updates `compiler.version` in
+both `daemon/profiles/mingw-*` profiles (the LLVM major) and the Conan
+version if it rejects that compiler version.
 
 Not pinned by the repo: runner images and their apt packages (Ubuntu 24.04,
 Windows Server 2025; compilers, clang, valgrind on Linux), the dependencies
