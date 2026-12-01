@@ -9,6 +9,8 @@ Subcommands:
     conan-profiles       create the detected Conan base profiles (default, clang)
     musl-toolchain [--print] [--print-key] [ARCH]   fetch/verify the pinned
                          Bootlin musl toolchain for ARCH (default x86_64)
+    mingw-toolchain [--print] [--print-key]   fetch/verify the pinned llvm-mingw
+                         toolchain (cross-builds the mingw-* Windows presets)
     libuv-patches [import|export|check] [--force]   rebuild a scratch git tree of
                          libuv from daemon/recipes/libuv (import), write its commits
                          back as the recipe's patch series (export), or prove the
@@ -167,30 +169,30 @@ def tool(name: str) -> str:
 # downloads, verifies and caches it. Never re-host the tarball: Bootlin's
 # server is its only source, and mirroring a GPL toolchain would make this
 # repo a distributor of it.
-class MuslToolchain(NamedTuple):
+class Toolchain(NamedTuple):
     name: str
     url: str
     sha256: str
-    bin_prefix: str  # e.g. "x86_64-linux", the `bin/<prefix>-gcc` executable
+    probe: str  # path relative to the tree of an executable proving it is usable
 
 
 def _bootlin_toolchain(
     bootlin_arch: str, name: str, sha256: str, bin_prefix: str
-) -> MuslToolchain:
-    return MuslToolchain(
+) -> Toolchain:
+    return Toolchain(
         name=name,
         url=(
             "https://toolchains.bootlin.com/downloads/releases/toolchains/"
             f"{bootlin_arch}/tarballs/{name}.tar.xz"
         ),
         sha256=sha256,
-        bin_prefix=bin_prefix,
+        probe=f"bin/{bin_prefix}-gcc",
     )
 
 
 # Keyed by the arch name `just`/dev.py subcommands take (not Bootlin's own
 # per-arch URL segment, which is passed separately above).
-MUSL_TOOLCHAINS: dict[str, MuslToolchain] = {
+MUSL_TOOLCHAINS: dict[str, Toolchain] = {
     "x86_64": _bootlin_toolchain(
         "x86-64",
         "x86-64--musl--stable-2026.08-1",
@@ -230,27 +232,25 @@ def cache_root() -> Path:
     return root
 
 
-def musl_toolchain_dir(arch: str = DEFAULT_MUSL_ARCH) -> Path:
-    return cache_root() / "toolchains" / MUSL_TOOLCHAINS[arch].name
+def toolchain_dir(toolchain: Toolchain) -> Path:
+    return cache_root() / "toolchains" / toolchain.name
 
 
-def _musl_toolchain_stamp(directory: Path) -> Path:
+def _toolchain_stamp(directory: Path) -> Path:
     return directory / ".taz-sha256"
 
 
-def _musl_toolchain_valid(directory: Path, arch: str = DEFAULT_MUSL_ARCH) -> bool:
-    toolchain = MUSL_TOOLCHAINS[arch]
-    stamp = _musl_toolchain_stamp(directory)
-    gcc = directory / "bin" / f"{toolchain.bin_prefix}-gcc"
+def _toolchain_valid(directory: Path, toolchain: Toolchain) -> bool:
+    stamp = _toolchain_stamp(directory)
     return (
         stamp.is_file()
         and stamp.read_text().strip() == toolchain.sha256
-        and gcc.exists()
+        and (directory / toolchain.probe).exists()
     )
 
 
-def _download_musl_toolchain(
-    directory: Path, arch: str = DEFAULT_MUSL_ARCH, *, quiet: bool = False
+def _download_toolchain(
+    directory: Path, toolchain: Toolchain, *, quiet: bool = False
 ) -> None:
     """Download, verify and unpack the pinned toolchain into `directory`.
 
@@ -261,7 +261,6 @@ def _download_musl_toolchain(
     renames the tree into place and stamps it. A concurrent fetch that
     finished first is kept as it is.
     """
-    toolchain = MUSL_TOOLCHAINS[arch]
     root = directory.parent
     root.mkdir(parents=True, exist_ok=True)
     fd, part_name = tempfile.mkstemp(
@@ -312,33 +311,50 @@ def _download_musl_toolchain(
                     f"error: {relocate.name} failed (exit {result.returncode}): "
                     f"{result.stdout}{result.stderr}"
                 )
-        if _musl_toolchain_valid(directory, arch):
+        if _toolchain_valid(directory, toolchain):
             return
         if directory.exists():
             shutil.rmtree(directory)
         extracted.rename(directory)
-        _musl_toolchain_stamp(directory).write_text(toolchain.sha256 + "\n")
+        _toolchain_stamp(directory).write_text(toolchain.sha256 + "\n")
     finally:
         part.unlink(missing_ok=True)
         if tmp is not None:
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+def ensure_toolchain(toolchain: Toolchain, *, quiet: bool = False) -> Path:
+    """Return the pinned toolchain's directory, fetching it if necessary."""
+    directory = toolchain_dir(toolchain)
+    if _toolchain_valid(directory, toolchain):
+        return directory
+    _download_toolchain(directory, toolchain, quiet=quiet)
+    if not _toolchain_valid(directory, toolchain):
+        sys.exit(
+            f"error: {directory} invalid after fetch "
+            f"(missing {toolchain.probe} or a matching stamp)"
+        )
+    return directory
+
+
+def musl_toolchain_dir(arch: str = DEFAULT_MUSL_ARCH) -> Path:
+    return toolchain_dir(MUSL_TOOLCHAINS[arch])
+
+
+def _musl_toolchain_valid(directory: Path, arch: str = DEFAULT_MUSL_ARCH) -> bool:
+    return _toolchain_valid(directory, MUSL_TOOLCHAINS[arch])
+
+
+def _download_musl_toolchain(
+    directory: Path, arch: str = DEFAULT_MUSL_ARCH, *, quiet: bool = False
+) -> None:
+    _download_toolchain(directory, MUSL_TOOLCHAINS[arch], quiet=quiet)
+
+
 def ensure_musl_toolchain(
     arch: str = DEFAULT_MUSL_ARCH, *, quiet: bool = False
 ) -> Path:
-    """Return the pinned toolchain's directory, fetching it if necessary."""
-    directory = musl_toolchain_dir(arch)
-    if _musl_toolchain_valid(directory, arch):
-        return directory
-    _download_musl_toolchain(directory, arch, quiet=quiet)
-    if not _musl_toolchain_valid(directory, arch):
-        bin_prefix = MUSL_TOOLCHAINS[arch].bin_prefix
-        sys.exit(
-            f"error: {directory} invalid after fetch "
-            f"(missing bin/{bin_prefix}-gcc or a matching stamp)"
-        )
-    return directory
+    return ensure_toolchain(MUSL_TOOLCHAINS[arch], quiet=quiet)
 
 
 def cmd_musl_toolchain(
@@ -347,8 +363,62 @@ def cmd_musl_toolchain(
     if print_key:
         print(f"musl-toolchain-{MUSL_TOOLCHAINS[arch].sha256}")
         return
-    directory = ensure_musl_toolchain(arch, quiet=print_only)
-    print(directory)
+    print(ensure_musl_toolchain(arch, quiet=print_only))
+
+
+def _llvm_mingw_toolchain(release: str, sha256: str) -> Toolchain:
+    name = f"llvm-mingw-{release}-msvcrt-ubuntu-22.04-x86_64"
+    return Toolchain(
+        name=name,
+        url=(
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/"
+            f"{release}/{name}.tar.xz"
+        ),
+        sha256=sha256,
+        probe="bin/x86_64-w64-mingw32-clang",
+    )
+
+
+# llvm-mingw (clang + lld, msvcrt flavour): one x86_64-hosted tarball cross
+# builds both the i686 and the x86_64 Windows targets. Pinned like the musl
+# toolchains; never re-hosted (GitHub's release is its only source). A bump
+# edits the release and the sha256 here.
+MINGW_TOOLCHAIN = _llvm_mingw_toolchain(
+    "20261020", "ceb8c5acc6f76e143f9c714772d2fa677027802561ce68c396e8dc990a80f0b6"
+)
+
+
+def mingw_toolchain_dir() -> Path:
+    return toolchain_dir(MINGW_TOOLCHAIN)
+
+
+def mingw_host_error() -> str | None:
+    """Why this host cannot use the pinned llvm-mingw, or None when it can.
+
+    The tarball is an x86_64 Linux build, so on Windows or another
+    architecture a fetch would download it only to fail inside Conan.
+    """
+    if IS_WINDOWS or sys.platform != "linux" or platform.machine() != "x86_64":
+        return (
+            "error: the mingw-* presets cross-build on x86_64 Linux only (the "
+            "pinned llvm-mingw is an x86_64 Linux build). Build them there; "
+            "`just win --with-build PRESET smoke-prebuilt PRESET` then runs the "
+            "result on the Windows VM."
+        )
+    return None
+
+
+def ensure_mingw_toolchain(*, quiet: bool = False) -> Path:
+    if why := mingw_host_error():
+        sys.exit(why)
+    return ensure_toolchain(MINGW_TOOLCHAIN, quiet=quiet)
+
+
+def cmd_mingw_toolchain(*, print_only: bool, print_key: bool) -> None:
+    if print_key:
+        print(f"mingw-toolchain-{MINGW_TOOLCHAIN.sha256}")
+        return
+    print(ensure_mingw_toolchain(quiet=print_only))
 
 
 # ---------------------------------------------------------------------------
@@ -476,8 +546,25 @@ def musl_arch_for_preset(preset: str) -> str:
     return DEFAULT_MUSL_ARCH
 
 
+MINGW_ARCHES = ("i686", "x86_64")
+
+
+def is_mingw_preset(preset: str) -> bool:
+    return preset in {f"mingw-{arch}-release" for arch in MINGW_ARCHES}
+
+
+def mingw_arch_for_preset(preset: str) -> str:
+    """`i686` or `x86_64`, for a preset already known to be a mingw one."""
+    return preset.removeprefix("mingw-").removesuffix("-release")
+
+
 def host_profiles_for(preset: str) -> list[str]:
     """Host profile chain for a preset: detected base first, then our partials."""
+    if is_mingw_preset(preset):
+        # Complete profile, routed ahead of the `windows-` branch below: the
+        # clang cross toolchain is unknown to `default`, and the MSVC chain
+        # would pick the wrong compiler.
+        return [str(PROFILES_DIR / f"mingw-{mingw_arch_for_preset(preset)}")]
     if is_musl_preset(preset):
         # Complete profile: the Bootlin toolchain is unknown to `default`.
         arch = musl_arch_for_preset(preset)
@@ -504,13 +591,21 @@ def host_profiles_for(preset: str) -> list[str]:
 def conan_env(preset: str) -> dict[str, str]:
     """Environment for a Conan invocation on `preset`.
 
-    Identity for every preset except musl, which gets its own Conan home
-    per arch (so its from-source packages never collide with the glibc
-    ones in ~/.conan2, nor with another arch's musl packages — package ids
-    cover neither the libc nor [conf] keys such as compiler_executables)
-    and TAZ_MUSL_TOOLCHAIN for the profile's jinja template to read that
-    arch's toolchain compiler paths from.
+    Identity for every preset except musl and mingw, which get their own
+    Conan home per arch (so their from-source packages never collide with
+    the glibc ones in ~/.conan2, nor with another arch's packages — package
+    ids cover neither the libc nor, by default, [conf] keys such as
+    compiler_executables and the link flags) and TAZ_MUSL_TOOLCHAIN /
+    TAZ_MINGW_TOOLCHAIN for the profile's jinja template to read the
+    toolchain's compiler paths from.
     """
+    if is_mingw_preset(preset):
+        arch = mingw_arch_for_preset(preset)
+        return {
+            **os.environ,
+            "CONAN_HOME": str(cache_root() / f"conan-mingw-{arch}"),
+            "TAZ_MINGW_TOOLCHAIN": str(mingw_toolchain_dir()),
+        }
     if not is_musl_preset(preset):
         return dict(os.environ)
     arch = musl_arch_for_preset(preset)
@@ -522,8 +617,8 @@ def conan_env(preset: str) -> dict[str, str]:
     }
 
 
-def ensure_musl_conan_home(env: dict[str, str]) -> None:
-    """Detect a `default` build profile in the musl preset's own Conan home.
+def ensure_conan_home(env: dict[str, str]) -> None:
+    """Detect a `default` build profile in a preset's own Conan home.
 
     `--profile:build` defaults to `default`, resolved inside whatever
     CONAN_HOME is active; `just setup`'s `conan-profiles` only ever
@@ -595,7 +690,10 @@ def cmd_deps(preset: str) -> None:
     env = conan_env(preset)
     if is_musl_preset(preset):
         ensure_musl_toolchain(musl_arch_for_preset(preset))
-        ensure_musl_conan_home(env)
+        ensure_conan_home(env)
+    elif is_mingw_preset(preset):
+        ensure_mingw_toolchain()
+        ensure_conan_home(env)
     cached = os.environ.get(CI_CONAN_PRESET_VAR)
     if cached and conan_profile_args(preset) != conan_profile_args(cached):
         sys.exit(
@@ -627,7 +725,10 @@ def cmd_lock_deps(preset: str) -> None:
     env = conan_env(preset)
     if is_musl_preset(preset):
         ensure_musl_toolchain(musl_arch_for_preset(preset))
-        ensure_musl_conan_home(env)
+        ensure_conan_home(env)
+    elif is_mingw_preset(preset):
+        ensure_mingw_toolchain()
+        ensure_conan_home(env)
     export_libuv_recipe(env, check_lock=False)  # the lock is being rewritten
     run(
         [
@@ -645,8 +746,31 @@ def cmd_lock_deps(preset: str) -> None:
 
 
 def cmd_configure(preset: str) -> None:
+    """`just deps`, then configure the preset, starting its cache over when
+    Conan's generated toolchain changed since the last configure.
+
+    Conan hands the compilers and the profile's flags to CMake as
+    `CMAKE_<LANG>_FLAGS_INIT` and the like, which seed the cache only on a
+    tree's first configure: without `--fresh`, an edited profile flag (or a
+    toolchain bump, or a rebuilt dependency, whose package folder the file
+    names) would never reach an existing build tree. The stamp says `pending`
+    until a configure of the current toolchain succeeds, so a failed one is
+    retried fresh; a tree configured before stamps existed is taken as
+    current.
+    """
     cmd_deps(preset)
-    run([tool("cmake"), "-S", ROOT / "daemon", "--preset", preset])
+    build = ROOT / "daemon" / "build" / preset
+    toolchain = build / "conan" / "conan_toolchain.cmake"
+    stamp = build / ".taz-conan-toolchain.sha256"
+    digest = hashlib.sha256(toolchain.read_bytes()).hexdigest()
+    seen = stamp.read_text().strip() if stamp.is_file() else None
+    cmd: list[str | Path] = [tool("cmake"), "-S", ROOT / "daemon", "--preset", preset]
+    if seen is not None and seen != digest and (build / "CMakeCache.txt").is_file():
+        cmd.append("--fresh")
+    if seen != digest:
+        stamp.write_text("pending\n")
+    run(cmd)
+    stamp.write_text(digest + "\n")
 
 
 def cmd_conan_cache_key(preset: str) -> None:
@@ -657,16 +781,18 @@ def cmd_conan_cache_key(preset: str) -> None:
     new compiler starts a fresh cache), conanfile.py and conan.lock, every
     file under daemon/recipes/libuv (each relative path with its sha256, in
     sorted order, so a patch edit starts a fresh cache), and (for musl
-    presets) the pinned toolchain hash, so a toolchain bump starts a fresh
+    and mingw presets) the pinned toolchain hash, so a toolchain bump starts a fresh
     cache too. CI restores
     exact matches only: package ids ignore [conf] such as
-    compiler_executables, so a cache filled under other profiles can satisfy
-    `conan install` with binaries the current profiles would not produce.
+    compiler_executables (except where a profile lists them in
+    tools.info.package_id:confs, as the mingw ones do), so a cache filled
+    under other profiles can satisfy `conan install` with binaries the
+    current profiles would not produce.
     """
     conan = tool("conan")
     env = conan_env(preset)
-    if is_musl_preset(preset):
-        ensure_musl_conan_home(env)
+    if is_musl_preset(preset) or is_mingw_preset(preset):
+        ensure_conan_home(env)
     version = subprocess.run(
         [conan, "--version"], capture_output=True, text=True, check=True, env=env
     ).stdout
@@ -687,6 +813,8 @@ def cmd_conan_cache_key(preset: str) -> None:
     ]
     if is_musl_preset(preset):
         parts.append(MUSL_TOOLCHAINS[musl_arch_for_preset(preset)].sha256)
+    elif is_mingw_preset(preset):
+        parts.append(MINGW_TOOLCHAIN.sha256)
     for part in parts:
         digest.update(part.encode())
     # Conan imports the recipe in place, leaving a (gitignored) __pycache__
@@ -1857,33 +1985,106 @@ def judge_libuv_imports(
     return errors
 
 
-def cmd_libuv_imports(variant: str) -> None:
-    """Check the variant's libuv static lib with `dumpbin /symbols`."""
-    if not IS_WINDOWS:
-        sys.exit("error: libuv-imports runs on Windows (just win libuv-imports ...)")
-    lib = LIBUV_TEST_TREE / variant / "build" / "libuv.lib"
+def libuv_nm_imports(text: str, arch: str) -> set[str]:
+    """Bare names of the undefined symbols in `llvm-nm -u` output of a mingw
+    libuv.a, like `libuv_lib_undefined` for dumpbin.
+
+    Every `U` row counts, not only the `__imp_` ones: mingw-w64 declares some
+    APIs (psapi, netioapi, ntsecapi, shlobj) without dllimport, so a call to
+    one is a plain `_Name@N` (i686) or `Name` (x86_64) reference. `__imp_` is
+    stripped, then on i686 the C decoration (one leading `_`, a stdcall
+    `@N`): `__imp__Foo@8` and `_Foo@8` (i686) and `__imp_Foo` and `Foo`
+    (x86_64) all come out as `Foo`, and `__imp___snwprintf_s` (i686) and
+    `__imp__snwprintf_s` (x86_64) as `_snwprintf_s`.
+    """
+    names: set[str] = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or parts[0] != "U":
+            continue  # an archive member's `name.obj:` header or a blank line
+        name = parts[1].removeprefix("__imp_")
+        if arch == "i686":
+            name = re.sub(r"@\d+$", "", name.removeprefix("_"))
+        names.add(name)
+    return names
+
+
+def libuv_a_for_preset(preset: str) -> Path:
+    """The Conan-built libuv.a a mingw preset links, from its generated data."""
+    conan_dir = ROOT / "daemon" / "build" / preset / "conan"
+    found = sorted(conan_dir.glob("libuv-release-*-data.cmake"))
+    if not found:
+        sys.exit(f"error: no libuv data in {conan_dir}; run `just deps {preset}` first")
+    m = re.search(r'libuv_PACKAGE_FOLDER_RELEASE\s+"([^"]+)"', found[0].read_text())
+    if m is None:
+        sys.exit(f"error: libuv_PACKAGE_FOLDER_RELEASE not found in {found[0]}")
+    lib = Path(m.group(1)) / "lib" / "libuv.a"
     if not lib.is_file():
-        sys.exit(
-            f"error: {lib} not found; run "
-            f"`just libuv-test {variant} --build-only` first"
-        )
-    ensure_msvc_env()  # dumpbin ships with MSVC
-    dump = subprocess.run(
-        [tool("dumpbin"), "/symbols", str(lib)],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        check=True,
-    ).stdout
-    undefined = libuv_lib_undefined(dump)
+        sys.exit(f"error: {lib} not found; run `just deps {preset}` first")
+    return lib
+
+
+def cmd_libuv_imports(variant: str) -> None:
+    """Check a libuv static lib: dumpbin on Windows, llvm-nm for a mingw preset."""
+    if is_mingw_preset(variant):
+        if why := mingw_host_error():
+            sys.exit(why)
+        lib = libuv_a_for_preset(variant)
+        nm = ensure_mingw_toolchain() / "bin" / "llvm-nm"
+        dump = subprocess.run(
+            [str(nm), "-u", str(lib)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+        ).stdout
+        undefined = libuv_nm_imports(dump, mingw_arch_for_preset(variant))
+        kind = "legacy"
+    else:
+        if not IS_WINDOWS:
+            sys.exit(
+                "error: libuv-imports runs on Windows (just win libuv-imports ...); "
+                "on Linux it takes a mingw preset"
+            )
+        if variant not in LIBUV_TEST_VARIANT_NAMES:
+            sys.exit(
+                f"error: unknown variant {variant!r} "
+                f"(expected one of {list(LIBUV_TEST_VARIANT_NAMES)})"
+            )
+        lib = LIBUV_TEST_TREE / variant / "build" / "libuv.lib"
+        if not lib.is_file():
+            sys.exit(
+                f"error: {lib} not found; run "
+                f"`just libuv-test {variant} --build-only` first"
+            )
+        ensure_msvc_env()  # dumpbin ships with MSVC
+        dump = subprocess.run(
+            [tool("dumpbin"), "/symbols", str(lib)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+        ).stdout
+        undefined = libuv_lib_undefined(dump)
+        kind = variant
     seen = sorted(undefined & LIBUV_LEGACY_IMPORTS)
     print(f"libuv-imports {variant}: inventory imports present: {seen or 'none'}")
     named = libuv_lib_names(lib.read_bytes(), LIBUV_LEGACY_SYNC_NAMES)
     print(f"libuv-imports {variant}: sync names present: {sorted(named) or 'none'}")
-    errors = judge_libuv_imports(variant, undefined, named)
+    errors = judge_libuv_imports(kind, undefined, named)
     if errors:
         sys.exit("error: " + "; ".join(errors))
     print(f"libuv-imports {variant}: pass ({lib})")
+
+
+def _ctest_test_dir_name(args: Sequence[str]) -> str:
+    """Last path component of ctest's `--test-dir` (either spelling), or ''."""
+    for i, arg in enumerate(args):
+        if arg == "--test-dir" and i + 1 < len(args):
+            return Path(args[i + 1]).name
+        if arg.startswith("--test-dir="):
+            return Path(arg.split("=", 1)[1]).name
+    return ""
 
 
 def cmd_passthrough(program: str, args: Sequence[str]) -> None:
@@ -1892,6 +2093,14 @@ def cmd_passthrough(program: str, args: Sequence[str]) -> None:
     ctest needs it too: MSVC's AddressSanitizer runtime is a DLL that lives in
     the MSVC bin directory, which only vcvarsall puts on PATH.
     """
+    if program == "ctest" and not IS_WINDOWS:
+        preset = _ctest_test_dir_name(args)
+        if is_mingw_preset(preset):
+            sys.exit(
+                f"error: {preset} is a Windows cross-build: its tests cannot run "
+                f"on Linux. To run its tazd.exe on the Windows VM: just win "
+                f"--with-build {preset} smoke-prebuilt {preset}"
+            )
     ensure_msvc_env()
     run([tool(program), *args])
 
@@ -2809,6 +3018,15 @@ def cmd_doctor() -> None:
                     f"  <- run `just musl-toolchain {arch}`"
                 )
                 warnings.append(f"musl-toolchain-{arch}")
+        print("llvm-mingw toolchain (optional, for the mingw-* presets):")
+        mingw_dir = mingw_toolchain_dir()
+        if mingw_host_error():
+            print("  n/a      llvm-mingw: the mingw-* presets build on x86_64 Linux")
+        elif _toolchain_valid(mingw_dir, MINGW_TOOLCHAIN):
+            print(f"  ok       llvm-mingw: {mingw_dir}")
+        else:
+            print(f"  missing  llvm-mingw: {mingw_dir}  <- run `just mingw-toolchain`")
+            warnings.append("mingw-toolchain")
 
     submodules = [ROOT / "daemon" / "third_party" / "nanopb" / "pb.h"]
     print("submodules:")
@@ -2908,7 +3126,7 @@ def cmd_clean() -> None:
 
 
 def daemon_binary(preset: str) -> Path:
-    name = "tazd.exe" if IS_WINDOWS else "tazd"
+    name = "tazd.exe" if IS_WINDOWS or is_mingw_preset(preset) else "tazd"
     return ROOT / "daemon" / "build" / preset / name
 
 
@@ -3071,9 +3289,10 @@ def _verify_static_smoke(binary: Path) -> None:
             subprocess.run([docker, "rmi", "-f", tag], check=False)
 
 
-def _verify_static_windows(binary: Path) -> None:
-    ensure_msvc_env()  # dumpbin ships with MSVC
-    allowed = {
+# The system DLLs a Windows tazd.exe may import (anything else is a runtime
+# dependency the target machine may not have).
+WINDOWS_SYSTEM_DLLS: frozenset[str] = frozenset(
+    {
         "kernel32.dll",
         "ntdll.dll",
         "advapi32.dll",
@@ -3087,6 +3306,12 @@ def _verify_static_windows(binary: Path) -> None:
         "ole32.dll",
         "user32.dll",
     }
+)
+
+
+def _verify_static_windows(binary: Path) -> None:
+    ensure_msvc_env()  # dumpbin ships with MSVC
+    allowed = WINDOWS_SYSTEM_DLLS
     out = subprocess.run(
         [tool("dumpbin"), "/dependents", str(binary)],
         capture_output=True,
@@ -3104,6 +3329,128 @@ def _verify_static_windows(binary: Path) -> None:
         sys.exit(f"error: unexpected DLL dependencies: {sorted(unexpected)}")
 
 
+# The OS/subsystem version lld stamps for each mingw arch: 5.0 is XP, 5.2 is
+# XP x64 / Server 2003. lld's own default is 6.0, which XP refuses to load.
+MINGW_PE_STAMP = {"i686": ("5", "0"), "x86_64": ("5", "2")}
+MINGW_PE_MACHINE = {
+    "i686": "IMAGE_FILE_MACHINE_I386",
+    "x86_64": "IMAGE_FILE_MACHINE_AMD64",
+}
+_PE_VERSION_KEYS = (
+    "MajorOperatingSystemVersion",
+    "MinorOperatingSystemVersion",
+    "MajorSubsystemVersion",
+    "MinorSubsystemVersion",
+)
+_PE_FIELD_RE = re.compile(r"^\s+(\w+): (\S+)")
+_PE_CHARACTERISTICS_RE = re.compile(r"^\s+Characteristics \[ \((0x[0-9A-Fa-f]+)\)")
+_PE_IMPORT_NAME_RE = re.compile(r"^\s+Name: (\S+)")
+
+
+def pe_header_fields(text: str) -> dict[str, str]:
+    """Machine, OS/subsystem versions, DllCharacteristics and LoadConfig size.
+
+    Reads `llvm-readobj --file-headers [--coff-load-config]` output. `Machine`
+    is the symbolic name (IMAGE_FILE_MACHINE_I386), `DllCharacteristics` the
+    optional header's `Characteristics` mask (the file header has its own),
+    `LoadConfigSize` the `Size` of the `LoadConfig [` block when present.
+    """
+    fields: dict[str, str] = {}
+    section = ""
+    for line in text.splitlines():
+        if line.startswith("ImageOptionalHeader"):
+            section = "optional"
+        elif line.startswith("LoadConfig"):
+            section = "loadconfig"
+        elif line and not line[0].isspace() and not line.startswith("}"):
+            section = ""
+        if m := _PE_CHARACTERISTICS_RE.match(line):
+            if section == "optional":
+                fields["DllCharacteristics"] = m.group(1)
+            continue
+        if not (m := _PE_FIELD_RE.match(line)):
+            continue
+        key, value = m.groups()
+        if key == "Machine" or (key in _PE_VERSION_KEYS and section == "optional"):
+            fields[key] = value
+        elif key == "Size" and section == "loadconfig":
+            fields["LoadConfigSize"] = value
+    return fields
+
+
+def pe_imported_dlls(text: str) -> set[str]:
+    """Lowercased DLL names from `llvm-readobj --coff-imports` (regular + delay)."""
+    dlls: set[str] = set()
+    in_import = False
+    for line in text.splitlines():
+        if re.match(r"^(Delay)?Import \{", line):
+            in_import = True
+        elif in_import and (m := _PE_IMPORT_NAME_RE.match(line)):
+            dlls.add(m.group(1).lower())
+            in_import = False
+    return dlls
+
+
+# Every mingw tazd.exe imports these; their absence means the import table was
+# not read (an `llvm-readobj` option or output format changed), so the DLL
+# check below would pass having checked nothing.
+PE_ALWAYS_IMPORTED: frozenset[str] = frozenset({"kernel32.dll", "msvcrt.dll"})
+
+
+def judge_pe(fields: dict[str, str], dlls: set[str], arch: str) -> list[str]:
+    """Errors for a mingw tazd.exe's header and import set; empty when it passes."""
+    errors: list[str] = []
+    if missing := sorted(PE_ALWAYS_IMPORTED - dlls):
+        errors.append(f"no import of {', '.join(missing)}: import table not read")
+    want_machine = MINGW_PE_MACHINE[arch]
+    if fields.get("Machine") != want_machine:
+        errors.append(f"machine is {fields.get('Machine')}, expected {want_machine}")
+    major, minor = MINGW_PE_STAMP[arch]
+    for kind in ("OperatingSystem", "Subsystem"):
+        got = (fields.get(f"Major{kind}Version"), fields.get(f"Minor{kind}Version"))
+        if got != (major, minor):
+            errors.append(
+                f"{kind} version is {got[0]}.{got[1]}, expected {major}.{minor}"
+            )
+    unexpected = dlls - WINDOWS_SYSTEM_DLLS - {"msvcrt.dll"}
+    if unexpected:
+        errors.append(f"unexpected DLL dependencies: {sorted(unexpected)}")
+    return errors
+
+
+def _verify_static_pe(binary: Path, arch: str) -> None:
+    readobj = ensure_mingw_toolchain() / "bin" / "llvm-readobj"
+    text = subprocess.run(
+        [
+            str(readobj),
+            "--file-headers",
+            "--coff-imports",
+            "--coff-load-config",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    fields = pe_header_fields(text)
+    dlls = pe_imported_dlls(text)
+    major, minor = MINGW_PE_STAMP[arch]
+    print(
+        f"stamp: os {fields.get('MajorOperatingSystemVersion')}."
+        f"{fields.get('MinorOperatingSystemVersion')} subsystem "
+        f"{fields.get('MajorSubsystemVersion')}."
+        f"{fields.get('MinorSubsystemVersion')} machine {fields.get('Machine')} "
+        f"(want {major}.{minor})"
+    )
+    print(
+        f"dllcharacteristics: {fields.get('DllCharacteristics')} "
+        f"loadconfig size: {fields.get('LoadConfigSize')}"
+    )
+    print(f"dependencies: {sorted(dlls)}")
+    if errors := judge_pe(fields, dlls, arch):
+        sys.exit("error: " + "; ".join(errors))
+
+
 def cmd_verify_static(preset: str, *, smoke: bool = True) -> None:
     binary = daemon_binary(preset)
     if not binary.exists():
@@ -3117,7 +3464,9 @@ def cmd_verify_static(preset: str, *, smoke: bool = True) -> None:
             "cannot resolve:\n  " + "\n  ".join(hits)
         )
 
-    if IS_WINDOWS:
+    if is_mingw_preset(preset):
+        _verify_static_pe(binary, mingw_arch_for_preset(preset))
+    elif IS_WINDOWS:
         _verify_static_windows(binary)
     else:
         _verify_static_linux(binary, smoke=smoke)
@@ -3201,7 +3550,6 @@ def cmd_verify_release_bundle(preset: str) -> None:
     print(f"verified {out_dir.relative_to(ROOT)}")
 
 
-# ---------------------------------------------------------------------------
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="dev.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -3215,6 +3563,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument(
         "arch", nargs="?", default=DEFAULT_MUSL_ARCH, choices=sorted(MUSL_TOOLCHAINS)
     )
+    p = sub.add_parser("mingw-toolchain")
+    p.add_argument("--print", dest="print_only", action="store_true")
+    p.add_argument("--print-key", dest="print_key", action="store_true")
     p = sub.add_parser("libuv-patches")
     p.add_argument(
         "mode", nargs="?", default="import", choices=["import", "export", "check"]
@@ -3226,7 +3577,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--baseline", type=Path)
     p.add_argument("--jobs", type=int)
     p = sub.add_parser("libuv-imports")
-    p.add_argument("variant", choices=LIBUV_TEST_VARIANT_NAMES)
+    p.add_argument("variant")
     p = sub.add_parser("deps")
     p.add_argument("preset")
     p = sub.add_parser("lock-deps")
@@ -3294,6 +3645,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_musl_toolchain(
                 arch=args.arch, print_only=args.print_only, print_key=args.print_key
             )
+        case "mingw-toolchain":
+            cmd_mingw_toolchain(print_only=args.print_only, print_key=args.print_key)
         case "libuv-patches":
             cmd_libuv_patches(args.mode, force=args.force)
         case "libuv-test":

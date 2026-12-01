@@ -36,6 +36,28 @@ def _no_network(*_args: Any, **_kwargs: Any) -> None:
     raise AssertionError("no network access expected")
 
 
+@pytest.fixture(autouse=True)
+def _hermetic_cache(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every test gets its own empty cache root and no network but file://.
+
+    A regression that reaches a real fetch (a stub that no longer matches the
+    name it replaces) then fails the test instead of downloading a toolchain
+    into the developer's or a CI runner's cache.
+    """
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path_factory.mktemp("cache")))
+    real_urlopen = dev.urllib.request.urlopen
+
+    def file_only(url: Any, *args: Any, **kwargs: Any) -> Any:
+        target = url if isinstance(url, str) else url.full_url
+        if not target.startswith("file:"):
+            raise AssertionError(f"no network access expected: {target}")
+        return real_urlopen(url, *args, **kwargs)
+
+    monkeypatch.setattr(dev.urllib.request, "urlopen", file_only)
+
+
 # --- cache root precedence ---------------------------------------------------
 
 
@@ -86,10 +108,10 @@ def test_ensure_musl_toolchain_fast_path_needs_no_network(
     toolchain = _x86_64_toolchain()
     directory = tmp_path / "toolchain"
     (directory / "bin").mkdir(parents=True)
-    (directory / "bin" / f"{toolchain.bin_prefix}-gcc").write_text("#!/bin/sh\n")
+    (directory / toolchain.probe).write_text("#!/bin/sh\n")
     (directory / ".taz-sha256").write_text(toolchain.sha256)
 
-    monkeypatch.setattr(dev, "musl_toolchain_dir", lambda arch=None: directory)
+    monkeypatch.setattr(dev, "toolchain_dir", lambda toolchain: directory)
     monkeypatch.setattr(dev.urllib.request, "urlopen", _no_network)
 
     assert dev.ensure_musl_toolchain() == directory
@@ -99,7 +121,7 @@ def test_ensure_musl_toolchain_stale_stamp_is_not_valid(tmp_path: Path) -> None:
     toolchain = _x86_64_toolchain()
     directory = tmp_path / "toolchain"
     (directory / "bin").mkdir(parents=True)
-    (directory / "bin" / f"{toolchain.bin_prefix}-gcc").write_text("#!/bin/sh\n")
+    (directory / toolchain.probe).write_text("#!/bin/sh\n")
     (directory / ".taz-sha256").write_text("stale")
 
     assert dev._musl_toolchain_valid(directory) is False
@@ -144,7 +166,7 @@ def _make_toolchain_tarball(path: Path, toolchain: Any) -> bytes:
     bin/<prefix>-gcc and relocate-sdk.sh. Returns its bytes."""
     top = toolchain.name
     with tarfile.open(path, "w:xz") as tar:
-        names = (f"{top}/bin/{toolchain.bin_prefix}-gcc", f"{top}/relocate-sdk.sh")
+        names = (f"{top}/{toolchain.probe}", f"{top}/relocate-sdk.sh")
         for name in names:
             info = tarfile.TarInfo(name)
             info.size = 0
@@ -206,7 +228,7 @@ def test_download_musl_toolchain_keeps_a_concurrently_installed_tree(
     )
     directory = tmp_path / "install" / toolchain.name
     (directory / "bin").mkdir(parents=True)
-    (directory / "bin" / f"{toolchain.bin_prefix}-gcc").write_text("")
+    (directory / toolchain.probe).write_text("")
     (directory / ".taz-sha256").write_text(toolchain.sha256)
     marker = directory / "in-use"
     marker.write_text("")
@@ -230,6 +252,214 @@ def test_musl_toolchain_print_key_format(
     dev.cmd_musl_toolchain(print_only=False, print_key=True)
 
     assert capsys.readouterr().out.strip() == f"musl-toolchain-{fake_sha}"
+
+
+# --- mingw toolchain ---------------------------------------------------------
+
+
+def _patch_mingw_toolchain(monkeypatch: pytest.MonkeyPatch, **changes: str) -> Any:
+    patched = dev.MINGW_TOOLCHAIN._replace(**changes)
+    monkeypatch.setattr(dev, "MINGW_TOOLCHAIN", patched)
+    return patched
+
+
+def test_mingw_toolchain_pin_is_the_operators_release() -> None:
+    toolchain = dev.MINGW_TOOLCHAIN
+    assert toolchain.name == "llvm-mingw-20261020-msvcrt-ubuntu-22.04-x86_64"
+    assert toolchain.url == (
+        "https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/"
+        f"{toolchain.name}.tar.xz"
+    )
+    assert toolchain.sha256 == (
+        "ceb8c5acc6f76e143f9c714772d2fa677027802561ce68c396e8dc990a80f0b6"
+    )
+    assert toolchain.probe == "bin/x86_64-w64-mingw32-clang"
+
+
+def test_musl_toolchain_probes_are_the_gcc_executables() -> None:
+    assert dev.MUSL_TOOLCHAINS["i686"].probe == "bin/i686-linux-gcc"
+    assert dev.MUSL_TOOLCHAINS["aarch64"].probe == "bin/aarch64-linux-gcc"
+
+
+def test_ensure_mingw_toolchain_fast_path_needs_no_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path))
+    toolchain = dev.MINGW_TOOLCHAIN
+    directory = tmp_path / "toolchains" / toolchain.name
+    (directory / "bin").mkdir(parents=True)
+    (directory / toolchain.probe).write_text("")
+    (directory / ".taz-sha256").write_text(toolchain.sha256)
+    monkeypatch.setattr(dev.urllib.request, "urlopen", _no_network)
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: None)
+
+    assert dev.mingw_toolchain_dir() == directory
+    assert dev.ensure_mingw_toolchain() == directory
+
+
+@pytest.mark.parametrize(
+    ("is_windows", "platform_name", "machine", "ok"),
+    [
+        (False, "linux", "x86_64", True),
+        (True, "win32", "AMD64", False),
+        (False, "linux", "aarch64", False),
+        (False, "darwin", "x86_64", False),
+    ],
+)
+def test_mingw_host_error_allows_x86_64_linux_only(
+    monkeypatch: pytest.MonkeyPatch,
+    is_windows: bool,
+    platform_name: str,
+    machine: str,
+    ok: bool,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", is_windows)
+    monkeypatch.setattr(dev.sys, "platform", platform_name)
+    monkeypatch.setattr(dev.platform, "machine", lambda: machine)
+    assert (dev.mingw_host_error() is None) is ok
+
+
+def test_ensure_mingw_toolchain_refuses_before_fetching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: "error: not here")
+
+    def no_fetch(*_a: Any, **_k: Any) -> None:
+        raise AssertionError("no fetch expected")
+
+    monkeypatch.setattr(dev, "ensure_toolchain", no_fetch)
+    with pytest.raises(SystemExit, match="not here"):
+        dev.ensure_mingw_toolchain()
+
+
+def test_mingw_toolchain_stale_stamp_is_not_valid(tmp_path: Path) -> None:
+    toolchain = dev.MINGW_TOOLCHAIN
+    (tmp_path / "bin").mkdir()
+    (tmp_path / toolchain.probe).write_text("")
+    (tmp_path / ".taz-sha256").write_text("stale")
+    assert dev._toolchain_valid(tmp_path, toolchain) is False
+
+
+def test_toolchain_without_its_probe_is_not_valid(tmp_path: Path) -> None:
+    toolchain = dev.MINGW_TOOLCHAIN
+    (tmp_path / "bin").mkdir()
+    (tmp_path / ".taz-sha256").write_text(toolchain.sha256)
+    assert dev._toolchain_valid(tmp_path, toolchain) is False
+    (tmp_path / toolchain.probe).write_text("")
+    assert dev._toolchain_valid(tmp_path, toolchain) is True
+
+
+def test_download_mingw_toolchain_hash_mismatch_installs_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tarball = tmp_path / "src" / "fake.tar.xz"
+    tarball.parent.mkdir()
+    _make_tarball(tarball, b"not the real toolchain")
+    wrong_sha = "0" * 64
+    toolchain = _patch_mingw_toolchain(
+        monkeypatch, url=tarball.resolve().as_uri(), sha256=wrong_sha
+    )
+    directory = tmp_path / "install" / toolchain.name
+
+    with pytest.raises(SystemExit, match=wrong_sha):
+        dev._download_toolchain(directory, toolchain)
+
+    assert list(directory.parent.iterdir()) == []
+
+
+def test_download_mingw_toolchain_installs_and_stamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tarball = tmp_path / "src" / "toolchain.tar.xz"
+    tarball.parent.mkdir()
+    # llvm-mingw ships no relocate-sdk.sh: one top-level directory, bin/ inside.
+    with tarfile.open(tarball, "w:xz") as tar:
+        info = tarfile.TarInfo(
+            f"{dev.MINGW_TOOLCHAIN.name}/{dev.MINGW_TOOLCHAIN.probe}"
+        )
+        info.mode = 0o755
+        tar.addfile(info, io.BytesIO(b""))
+    toolchain = _patch_mingw_toolchain(
+        monkeypatch,
+        url=tarball.resolve().as_uri(),
+        sha256=hashlib.sha256(tarball.read_bytes()).hexdigest(),
+    )
+    directory = tmp_path / "install" / toolchain.name
+
+    dev._download_toolchain(directory, toolchain, quiet=True)
+
+    assert dev._toolchain_valid(directory, toolchain)
+    assert (directory / toolchain.probe).is_file()
+    assert list(directory.parent.iterdir()) == [directory]
+
+
+def _symlink_tarball(path: Path, link_name: str, target: str) -> None:
+    """A toolchain tarball like llvm-mingw's: the probe is a relative symlink
+    to clang-target-wrapper.sh, plus one more symlink `link_name`."""
+    top = dev.MINGW_TOOLCHAIN.name
+    with tarfile.open(path, "w:xz") as tar:
+        wrapper = tarfile.TarInfo(f"{top}/bin/clang-target-wrapper.sh")
+        wrapper.mode = 0o755
+        tar.addfile(wrapper, io.BytesIO(b""))
+        for name, linkname in (
+            (dev.MINGW_TOOLCHAIN.probe, "clang-target-wrapper.sh"),
+            (link_name, target),
+        ):
+            link = tarfile.TarInfo(f"{top}/{name}")
+            link.type = tarfile.SYMTYPE
+            link.linkname = linkname
+            tar.addfile(link)
+
+
+def test_download_toolchain_keeps_an_in_tree_symlink_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tarball = tmp_path / "src" / "toolchain.tar.xz"
+    tarball.parent.mkdir()
+    _symlink_tarball(tarball, "bin/clang", "clang-target-wrapper.sh")
+    toolchain = _patch_mingw_toolchain(
+        monkeypatch,
+        url=tarball.resolve().as_uri(),
+        sha256=hashlib.sha256(tarball.read_bytes()).hexdigest(),
+    )
+    directory = tmp_path / "install" / toolchain.name
+
+    dev._download_toolchain(directory, toolchain, quiet=True)
+
+    # A symlink, or a copy where the host cannot make symlinks (Windows).
+    assert (directory / toolchain.probe).exists()
+    assert dev._toolchain_valid(directory, toolchain)
+
+
+def test_download_toolchain_refuses_a_symlink_out_of_the_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tarball = tmp_path / "src" / "toolchain.tar.xz"
+    tarball.parent.mkdir()
+    _symlink_tarball(tarball, "bin/escape", "../../../../outside")
+    toolchain = _patch_mingw_toolchain(
+        monkeypatch,
+        url=tarball.resolve().as_uri(),
+        sha256=hashlib.sha256(tarball.read_bytes()).hexdigest(),
+    )
+    directory = tmp_path / "install" / toolchain.name
+
+    with pytest.raises(tarfile.FilterError):
+        dev._download_toolchain(directory, toolchain, quiet=True)
+
+    assert list(directory.parent.iterdir()) == []
+
+
+def test_mingw_toolchain_print_key_format(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fake_sha = "cd" * 32
+    _patch_mingw_toolchain(monkeypatch, sha256=fake_sha)
+    monkeypatch.setattr(dev.urllib.request, "urlopen", _no_network)
+
+    dev.cmd_mingw_toolchain(print_only=False, print_key=True)
+
+    assert capsys.readouterr().out.strip() == f"mingw-toolchain-{fake_sha}"
 
 
 # --- host profile chains unchanged except for musl ---------------------------
@@ -382,6 +612,319 @@ def test_conan_env_gives_i686_and_aarch64_their_own_conan_home(
     assert aarch64_env["TAZ_MUSL_TOOLCHAIN"] == str(tmp_path / "aarch64")
 
 
+# --- mingw presets: profiles, presets, routing --------------------------------
+
+
+MINGW_PRESETS = ("mingw-i686-release", "mingw-x86_64-release")
+
+
+def _profile_section(name: str, section: str) -> dict[str, str]:
+    values: dict[str, str] = {}
+    active = False
+    for line in (dev.PROFILES_DIR / name).read_text().splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            active = stripped == f"[{section}]"
+        elif active and "=" in stripped and not stripped.startswith("#"):
+            key, _, value = stripped.partition("=")
+            values[key] = value
+    return values
+
+
+@pytest.mark.parametrize(
+    ("name", "arch", "minor_os"),
+    [("mingw-i686", "x86", "0"), ("mingw-x86_64", "x86_64", "2")],
+)
+def test_mingw_profile_settings_options_and_conf(
+    name: str, arch: str, minor_os: str
+) -> None:
+    settings = _profile_section(name, "settings")
+    assert settings == {
+        "os": "Windows",
+        "arch": arch,
+        "compiler": "clang",
+        "compiler.version": "23",
+        "compiler.libcxx": "libc++",
+        "compiler.cppstd": "17",
+    }
+    assert _profile_options(name) == [
+        "*:shared=False",
+        "libuv/*:legacy_fallbacks=True",
+    ]
+    conf = _profile_section(name, "conf")
+    assert conf["tools.cmake.cmaketoolchain:generator"] == "Ninja"
+    assert conf["tools.cmake.cmaketoolchain:system_name"] == "Windows"
+    triple = "i686" if arch == "x86" else "x86_64"
+    root = "{{ os.getenv('TAZ_MINGW_TOOLCHAIN') }}"
+    assert json.loads(conf["tools.build:compiler_executables"]) == {
+        "c": f"{root}/bin/{triple}-w64-mingw32-clang",
+        "cpp": f"{root}/bin/{triple}-w64-mingw32-clang++",
+        "rc": f"{root}/bin/{triple}-w64-mingw32-windres",
+    }
+    exelinkflags = json.loads(conf["tools.build:exelinkflags"])
+    assert exelinkflags[0] == "-static"
+    stamps = (
+        f"-Wl,--major-os-version=5,--minor-os-version={minor_os},"
+        f"--major-subsystem-version=5,--minor-subsystem-version={minor_os}"
+    )
+    assert stamps in exelinkflags
+    assert not any("municode" in flag or "flto" in flag for flag in exelinkflags)
+
+
+@pytest.mark.parametrize("name", ["mingw-i686", "mingw-x86_64"])
+def test_mingw_profile_time_bits_is_cflags_only(name: str) -> None:
+    conf = _profile_section(name, "conf")
+    cflags = json.loads(conf["tools.build:cflags"])
+    cxxflags = json.loads(conf["tools.build:cxxflags"])
+    assert "-D_TIME_BITS=64" in cflags
+    assert "-D_TIME_BITS=64" not in cxxflags
+    assert "-D__USE_MINGW_ANSI_STDIO=1" in cflags
+    assert "-D__USE_MINGW_ANSI_STDIO=1" in cxxflags
+
+
+@pytest.mark.parametrize(
+    ("name", "march"),
+    [("mingw-i686", "-march=pentium4"), ("mingw-x86_64", "-march=x86-64")],
+)
+def test_mingw_profile_pins_the_cpu_baseline(name: str, march: str) -> None:
+    conf = _profile_section(name, "conf")
+    for key in ("tools.build:cflags", "tools.build:cxxflags"):
+        flags = json.loads(conf[key])
+        assert flags[:2] == [march, "-mtune=generic"]
+
+
+@pytest.mark.parametrize("name", ["mingw-i686", "mingw-x86_64"])
+def test_mingw_profile_puts_flags_and_compilers_in_the_package_id(
+    name: str,
+) -> None:
+    conf = _profile_section(name, "conf")
+    in_id = set(json.loads(conf["tools.info.package_id:confs"]))
+    flag_confs = {k for k in conf if k.startswith("tools.build:")}
+    assert flag_confs <= in_id
+    assert "tools.build:compiler_executables" in in_id
+
+
+def test_mingw_presets_are_configure_and_build_only() -> None:
+    data = json.loads((dev.ROOT / "daemon" / "CMakePresets.json").read_text())
+    configure = {p["name"]: p for p in data["configurePresets"]}
+    build = {p["name"]: p for p in data["buildPresets"]}
+    test_names = {p["name"] for p in data.get("testPresets", [])}
+    assert configure["mingw-base"]["hidden"] is True
+    assert configure["mingw-base"]["inherits"] == "base"
+    assert configure["mingw-base"]["condition"] == {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux",
+    }
+    assert (
+        configure["mingw-base"]["cacheVariables"][
+            "CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE"
+        ]
+        == "PRE_TEST"
+    )
+    for preset in MINGW_PRESETS:
+        assert configure[preset]["inherits"] == "mingw-base"
+        variables = configure[preset]["cacheVariables"]
+        assert variables["CMAKE_BUILD_TYPE"] == "Release"
+        # A linker-flags cache variable would replace Conan's -static.
+        assert "CMAKE_EXE_LINKER_FLAGS" not in variables
+        assert build[preset]["configurePreset"] == preset
+        assert preset not in test_names
+
+
+def test_is_mingw_preset_and_arch() -> None:
+    assert dev.is_mingw_preset("mingw-i686-release") is True
+    assert dev.is_mingw_preset("mingw-x86_64-release") is True
+    assert dev.is_mingw_preset("windows-release") is False
+    assert dev.is_mingw_preset("linux-musl-release") is False
+    # Exact names only: no debug variant, no other arch, nothing longer.
+    assert dev.is_mingw_preset("mingw-i686-debug") is False
+    assert dev.is_mingw_preset("mingw-aarch64-release") is False
+    assert dev.is_mingw_preset("mingw-i686-release-lto") is False
+    assert dev.mingw_arch_for_preset("mingw-i686-release") == "i686"
+    assert dev.mingw_arch_for_preset("mingw-x86_64-release") == "x86_64"
+
+
+def test_host_profiles_for_mingw_is_a_standalone_complete_profile() -> None:
+    assert dev.host_profiles_for("mingw-i686-release") == [
+        str(dev.PROFILES_DIR / "mingw-i686")
+    ]
+    assert dev.host_profiles_for("mingw-x86_64-release") == [
+        str(dev.PROFILES_DIR / "mingw-x86_64")
+    ]
+
+
+def test_conan_env_gives_each_mingw_arch_its_own_home_and_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dev, "cache_root", lambda: tmp_path)
+    monkeypatch.setattr(dev, "mingw_toolchain_dir", lambda: tmp_path / "mingw")
+
+    for arch in ("i686", "x86_64"):
+        env = dev.conan_env(f"mingw-{arch}-release")
+        assert env["CONAN_HOME"] == str(tmp_path / f"conan-mingw-{arch}")
+        assert env["TAZ_MINGW_TOOLCHAIN"] == str(tmp_path / "mingw")
+
+
+def test_daemon_binary_is_an_exe_for_mingw_on_any_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    assert dev.daemon_binary("mingw-i686-release").name == "tazd.exe"
+    assert dev.daemon_binary("linux-musl-release").name == "tazd"
+
+
+def test_deps_fetches_the_mingw_toolchain_and_uses_its_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _record_conan_calls(tmp_path, monkeypatch)
+    fetched: list[bool] = []
+    homes: list[str] = []
+    monkeypatch.setattr(dev, "cache_root", lambda: tmp_path)
+    monkeypatch.setattr(dev, "mingw_toolchain_dir", lambda: tmp_path / "tc")
+    monkeypatch.setattr(
+        dev, "ensure_mingw_toolchain", lambda **_kw: fetched.append(True)
+    )
+    monkeypatch.setattr(
+        dev, "ensure_conan_home", lambda env: homes.append(env["CONAN_HOME"])
+    )
+
+    dev.cmd_deps("mingw-x86_64-release")
+
+    assert fetched == [True]
+    assert homes == [str(tmp_path / "conan-mingw-x86_64")]
+    export_env = calls[0][1]
+    assert export_env is not None
+    assert export_env["CONAN_HOME"] == str(tmp_path / "conan-mingw-x86_64")
+
+
+def test_lock_deps_fetches_the_mingw_toolchain_and_uses_its_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _record_conan_calls(tmp_path, monkeypatch)
+    fetched: list[bool] = []
+    homes: list[str] = []
+    monkeypatch.setattr(dev, "cache_root", lambda: tmp_path)
+    monkeypatch.setattr(dev, "mingw_toolchain_dir", lambda: tmp_path / "tc")
+    monkeypatch.setattr(
+        dev, "ensure_mingw_toolchain", lambda **_kw: fetched.append(True)
+    )
+    monkeypatch.setattr(
+        dev, "ensure_conan_home", lambda env: homes.append(env["CONAN_HOME"])
+    )
+
+    dev.cmd_lock_deps("mingw-i686-release")
+
+    home = str(tmp_path / "conan-mingw-i686")
+    assert fetched == [True]
+    assert homes == [home]
+    assert [c[0][1] for c in calls] == ["export", "lock"]
+    assert all(env is not None and env["CONAN_HOME"] == home for _, env in calls)
+    assert str(dev.PROFILES_DIR / "mingw-i686") in calls[1][0]
+
+
+# --- configure: a changed Conan toolchain starts the CMake cache over --------
+
+
+_STAMP = ".taz-conan-toolchain.sha256"
+
+
+def _configure_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toolchain: str
+) -> tuple[Path, list[list[str]]]:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    build = tmp_path / "daemon" / "build" / "mingw-i686-release"
+    (build / "conan").mkdir(parents=True)
+    (build / "conan" / "conan_toolchain.cmake").write_text(toolchain)
+    monkeypatch.setattr(dev, "cmd_deps", lambda _preset: None)
+    monkeypatch.setattr(dev, "tool", lambda name: name)
+    runs: list[list[str]] = []
+
+    def fake_run(cmd: Sequence[Any], **_k: Any) -> int:
+        runs.append([str(c) for c in cmd])
+        (build / "CMakeCache.txt").write_text("")  # as cmake would
+        return 0
+
+    monkeypatch.setattr(dev, "run", fake_run)
+    return build, runs
+
+
+def _digest(build: Path) -> str:
+    toolchain = (build / "conan" / "conan_toolchain.cmake").read_bytes()
+    return hashlib.sha256(toolchain).hexdigest()
+
+
+def test_configure_first_time_is_not_fresh_and_stamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    dev.cmd_configure("mingw-i686-release")
+    assert "--fresh" not in runs[0]
+    assert runs[0][-2:] == ["--preset", "mingw-i686-release"]
+    assert (build / _STAMP).read_text().strip() == _digest(build)
+
+
+def test_configure_reuses_the_cache_while_the_toolchain_is_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _build, runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    dev.cmd_configure("mingw-i686-release")
+    dev.cmd_configure("mingw-i686-release")
+    assert "--fresh" not in runs[1]
+
+
+def test_configure_is_fresh_when_the_toolchain_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    dev.cmd_configure("mingw-i686-release")
+    (build / "conan" / "conan_toolchain.cmake").write_text("set(A 2)\n")
+    dev.cmd_configure("mingw-i686-release")
+    assert runs[1][-1] == "--fresh"
+    assert (build / _STAMP).read_text().strip() == _digest(build)
+
+
+def test_configure_takes_a_tree_without_a_stamp_as_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A tree configured before the stamp existed (e.g. the Windows VM
+    # template's warm tree) is not started over: that would rebuild it.
+    build, runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    (build / "CMakeCache.txt").write_text("")
+    dev.cmd_configure("mingw-i686-release")
+    assert "--fresh" not in runs[0]
+    assert (build / _STAMP).read_text().strip() == _digest(build)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_configure_retries_fresh_after_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: bool
+) -> None:
+    build, runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    good_run = dev.run
+    if not first:
+        dev.cmd_configure("mingw-i686-release")  # stamped with A=1
+
+    def fail(cmd: Sequence[Any], **_k: Any) -> None:
+        runs.append([str(c) for c in cmd])
+        (build / "CMakeCache.txt").write_text("")  # cmake leaves a cache
+        sys.exit(1)
+
+    # A failed configure of a changed toolchain (A=2), then a revert to A=1:
+    # the cache may hold A=2's flags, so the next configure must be fresh.
+    (build / "conan" / "conan_toolchain.cmake").write_text("set(A 2)\n")
+    monkeypatch.setattr(dev, "run", fail)
+    with pytest.raises(SystemExit):
+        dev.cmd_configure("mingw-i686-release")
+    assert (build / _STAMP).read_text().strip() == "pending"
+
+    (build / "conan" / "conan_toolchain.cmake").write_text("set(A 1)\n")
+    monkeypatch.setattr(dev, "run", good_run)
+    dev.cmd_configure("mingw-i686-release")
+    assert runs[-1][-1] == "--fresh"
+    assert (build / _STAMP).read_text().strip() == _digest(build)
+
+
 # --- export-in-deps: the libuv recipe is exported before install/lock --------
 
 
@@ -481,7 +1024,7 @@ def test_deps_exports_into_the_musl_conan_home(
     monkeypatch.setattr(dev, "cache_root", lambda: tmp_path)
     monkeypatch.setattr(dev, "musl_toolchain_dir", lambda arch=None: tmp_path / "tc")
     monkeypatch.setattr(dev, "ensure_musl_toolchain", lambda arch=None: None)
-    monkeypatch.setattr(dev, "ensure_musl_conan_home", lambda env: None)
+    monkeypatch.setattr(dev, "ensure_conan_home", lambda env: None)
 
     dev.cmd_deps("linux-musl-release")
 
@@ -543,6 +1086,51 @@ def test_conan_cache_key_digest_includes_musl_sha_only_for_musl_preset(
         assert key.startswith("conan-Linux-gcc-15-Release-")
     assert musl_key_a != musl_key_b
     assert glibc_key != musl_key_a
+
+
+def test_conan_cache_key_covers_the_mingw_toolchain_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    profile = json.dumps(
+        {
+            "host": {
+                "settings": {
+                    "os": "Windows",
+                    "compiler": "clang",
+                    "compiler.version": "23",
+                    "build_type": "Release",
+                }
+            }
+        }
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        stdout = "2.x.y\n" if "--version" in cmd else profile
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(dev, "tool", lambda name: name)
+    monkeypatch.setattr(dev.subprocess, "run", fake_run)
+    monkeypatch.setattr(dev, "cache_root", lambda: tmp_path)
+    homes: list[str] = []
+    monkeypatch.setattr(
+        dev, "ensure_conan_home", lambda env: homes.append(env["CONAN_HOME"])
+    )
+    monkeypatch.setattr(dev, "mingw_toolchain_dir", lambda: tmp_path / "tc")
+
+    def key_for(preset: str) -> str:
+        dev.cmd_conan_cache_key(preset)
+        return capsys.readouterr().out.strip()
+
+    key_a = key_for("mingw-i686-release")
+    monkeypatch.setattr(
+        dev, "MINGW_TOOLCHAIN", dev.MINGW_TOOLCHAIN._replace(sha256="f" * 64)
+    )
+    key_b = key_for("mingw-i686-release")
+
+    assert key_a != key_b
+    # The key's profile is resolved in the preset's own home, which needs a
+    # detected `default` build profile there first.
+    assert homes == [str(tmp_path / "conan-mingw-i686")] * 2
 
 
 def test_conan_cache_key_changes_with_libuv_recipe_contents(
@@ -2838,3 +3426,403 @@ def test_libuv_imports_fails_a_legacy_lib_that_still_imports_post_xp(
     )
     with pytest.raises(SystemExit, match="legacy lib still imports GetTickCount64"):
         dev.cmd_libuv_imports("legacy")
+
+
+# --- mingw PE checks (verify-static, libuv-imports, test-c) -----------------
+# Trimmed from the real `llvm-readobj --file-headers --coff-imports
+# --coff-load-config` output of the built tazd.exe.
+_READOBJ_I686 = """\
+File: daemon/build/mingw-i686-release/tazd.exe
+ImageFileHeader {
+  Machine: IMAGE_FILE_MACHINE_I386 (0x14C)
+  Characteristics [ (0x102)
+    IMAGE_FILE_32BIT_MACHINE (0x100)
+    IMAGE_FILE_EXECUTABLE_IMAGE (0x2)
+  ]
+}
+ImageOptionalHeader {
+  Magic: 0x10B
+  MajorOperatingSystemVersion: 5
+  MinorOperatingSystemVersion: 0
+  MajorSubsystemVersion: 5
+  MinorSubsystemVersion: 0
+  Characteristics [ (0x8140)
+    IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE (0x40)
+  ]
+}
+Import {
+  Name: KERNEL32.dll
+  ImportLookupTableRVA: 0x4DEF8
+  Symbol: AcquireSRWLockExclusive (0)
+  Symbol: CloseHandle (0)
+}
+Import {
+  Name: msvcrt.dll
+  Symbol: _snwprintf_s (0)
+}
+Import {
+  Name: PSAPI.DLL
+  Symbol: GetProcessMemoryInfo (0)
+}
+LoadConfig [
+  Size: 0xBC
+  TimeDateStamp: 1970-01-01 00:00:00 (0x0)
+]
+"""
+
+
+def _readobj(
+    machine: str = "I386",
+    os_ver: tuple[str, str] = ("5", "0"),
+    subsystem_ver: tuple[str, str] | None = None,
+    extra_dll: str = "",
+) -> str:
+    sub = subsystem_ver or os_ver
+    text = _READOBJ_I686.replace(
+        "IMAGE_FILE_MACHINE_I386", f"IMAGE_FILE_MACHINE_{machine}"
+    )
+    for kind, (major, minor) in (("OperatingSystem", os_ver), ("Subsystem", sub)):
+        text = text.replace(
+            f"Major{kind}Version: 5", f"Major{kind}Version: {major}"
+        ).replace(f"Minor{kind}Version: 0", f"Minor{kind}Version: {minor}")
+    if extra_dll:
+        text += f"Import {{\n  Name: {extra_dll}\n}}\n"
+    return text
+
+
+def test_pe_header_fields_reads_the_optional_header_and_load_config() -> None:
+    assert dev.pe_header_fields(_READOBJ_I686) == {
+        "Machine": "IMAGE_FILE_MACHINE_I386",
+        "MajorOperatingSystemVersion": "5",
+        "MinorOperatingSystemVersion": "0",
+        "MajorSubsystemVersion": "5",
+        "MinorSubsystemVersion": "0",
+        "DllCharacteristics": "0x8140",
+        "LoadConfigSize": "0xBC",
+    }
+
+
+def test_pe_imported_dlls_lowercases_regular_and_delay_imports() -> None:
+    text = _READOBJ_I686 + "DelayImport {\n  Name: SHELL32.dll\n}\n"
+    assert dev.pe_imported_dlls(text) == {
+        "kernel32.dll",
+        "msvcrt.dll",
+        "psapi.dll",
+        "shell32.dll",
+    }
+
+
+def _judge(text: str, arch: str = "i686") -> list[str]:
+    errors: list[str] = dev.judge_pe(
+        dev.pe_header_fields(text), dev.pe_imported_dlls(text), arch
+    )
+    return errors
+
+
+def test_judge_pe_passes_the_expected_i686_exe() -> None:
+    assert _judge(_readobj()) == []
+
+
+def test_judge_pe_rejects_wrong_machine_stamp_and_runtime_dll() -> None:
+    errors = " ".join(
+        _judge(_readobj(machine="AMD64", os_ver=("6", "0"), extra_dll="libc++.dll"))
+    )
+    assert "IMAGE_FILE_MACHINE_AMD64" in errors
+    assert "OperatingSystem version is 6.0" in errors
+    assert "libc++.dll" in errors
+
+
+@pytest.mark.parametrize(
+    ("os_ver", "subsystem_ver", "wrong"),
+    [
+        (("5", "0"), ("6", "0"), "Subsystem version is 6.0"),  # what XP checks
+        (("5", "0"), ("5", "1"), "Subsystem version is 5.1"),  # minor only
+        (("5", "2"), ("5", "0"), "OperatingSystem version is 5.2"),
+    ],
+)
+def test_judge_pe_checks_each_version_field(
+    os_ver: tuple[str, str], subsystem_ver: tuple[str, str], wrong: str
+) -> None:
+    errors = _judge(_readobj(os_ver=os_ver, subsystem_ver=subsystem_ver))
+    assert errors == [f"{wrong}, expected 5.0"]
+
+
+def test_judge_pe_wants_5_2_for_x86_64() -> None:
+    text = _readobj(machine="AMD64", os_ver=("5", "2"))
+    assert _judge(text, "x86_64") == []
+    assert _judge(text, "i686")  # 5.2 is wrong for i686
+
+
+def test_judge_pe_fails_when_the_import_table_was_not_read() -> None:
+    # Header fields but no Import blocks: an empty DLL set must not pass.
+    headers_only = _READOBJ_I686.split("Import {", 1)[0]
+    errors = _judge(headers_only)
+    assert errors == ["no import of kernel32.dll, msvcrt.dll: import table not read"]
+
+
+def _fake_tool_run(
+    text: str, calls: list[list[str]] | None = None
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def fake(cmd: Sequence[str], **_: object) -> subprocess.CompletedProcess[str]:
+        if calls is not None:
+            calls.append([str(c) for c in cmd])
+        return subprocess.CompletedProcess(cmd, 0, stdout=text, stderr="")
+
+    return fake
+
+
+def _patch_mingw_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str
+) -> list[list[str]]:
+    binary = tmp_path / "tazd.exe"
+    binary.write_bytes(b"MZ")
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    monkeypatch.setattr(dev, "daemon_binary", lambda _preset: binary)
+    monkeypatch.setattr(dev, "nss_calls", lambda _dirs: [])
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: tmp_path / "tc")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev.subprocess, "run", _fake_tool_run(text, calls))
+    return calls
+
+
+def test_cmd_verify_static_checks_the_pe_for_a_mingw_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls = _patch_mingw_verify(tmp_path, monkeypatch, _readobj())
+    dev.cmd_verify_static("mingw-i686-release")
+    out = capsys.readouterr().out
+    assert "stamp: os 5.0 subsystem 5.0 machine IMAGE_FILE_MACHINE_I386" in out
+    assert "static link verified" in out
+    # The parsers only see what these options print: without --coff-imports
+    # the DLL set would be empty.
+    (cmd,) = calls
+    assert cmd[0] == str(tmp_path / "tc" / "bin" / "llvm-readobj")
+    assert {"--file-headers", "--coff-imports", "--coff-load-config"} <= set(cmd)
+    assert cmd[-1] == str(tmp_path / "tazd.exe")
+
+
+def test_cmd_verify_static_judges_x86_64_as_x86_64(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_mingw_verify(tmp_path, monkeypatch, _readobj())  # an i686 exe
+    with pytest.raises(SystemExit, match="expected IMAGE_FILE_MACHINE_AMD64"):
+        dev.cmd_verify_static("mingw-x86_64-release")
+
+
+def test_cmd_verify_static_rejects_a_6_0_stamp_for_a_mingw_preset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_mingw_verify(tmp_path, monkeypatch, _readobj(os_ver=("6", "0")))
+    with pytest.raises(SystemExit, match=r"OperatingSystem version is 6\.0"):
+        dev.cmd_verify_static("mingw-i686-release")
+
+
+# `llvm-nm -u` of a libuv.a: a member header, then `U` rows. mingw-w64 declares
+# psapi's functions without dllimport, so they are plain references.
+_NM_I686 = """\
+
+uv-common.c.obj:
+         U __imp__CloseHandle@4
+         U __imp___snwprintf_s
+         U _GetProcessMemoryInfo@12
+         U _memcpy
+         U _uv__free
+"""
+_NM_X86_64 = """\
+
+uv-common.c.obj:
+                 U __imp_CloseHandle
+                 U __imp__snwprintf_s
+                 U GetProcessMemoryInfo
+                 U memcpy
+"""
+
+
+def test_libuv_nm_imports_counts_every_undefined_symbol() -> None:
+    assert dev.libuv_nm_imports(_NM_I686, "i686") == {
+        "CloseHandle",
+        "_snwprintf_s",
+        "GetProcessMemoryInfo",
+        "memcpy",
+        "uv__free",
+    }
+    assert dev.libuv_nm_imports(_NM_X86_64, "x86_64") == {
+        "CloseHandle",
+        "_snwprintf_s",
+        "GetProcessMemoryInfo",
+        "memcpy",
+    }
+
+
+def _fake_libuv_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preset: str = "mingw-i686-release"
+) -> Path:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    conan = tmp_path / "daemon" / "build" / preset / "conan"
+    conan.mkdir(parents=True)
+    pkg = tmp_path / "pkg"
+    (pkg / "lib").mkdir(parents=True)
+    (conan / "libuv-release-x86-data.cmake").write_text(
+        f'set(libuv_PACKAGE_FOLDER_RELEASE "{pkg}")\n'
+    )
+    return pkg / "lib" / "libuv.a"
+
+
+def test_libuv_a_for_preset_reads_the_package_folder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lib = _fake_libuv_data(tmp_path, monkeypatch)
+    lib.write_bytes(b"!<arch>")
+    assert dev.libuv_a_for_preset("mingw-i686-release") == lib
+
+
+def test_libuv_a_for_preset_names_the_missing_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    with pytest.raises(SystemExit, match="just deps mingw-i686-release"):
+        dev.libuv_a_for_preset("mingw-i686-release")
+
+
+@pytest.mark.parametrize(
+    ("preset", "nm", "direct_call"),
+    [
+        (
+            "mingw-i686-release",
+            "  U __imp__CloseHandle@4\n  U __imp__CreateFileW@28\n",
+            "  U _K32GetProcessMemoryInfo@12\n",
+        ),
+        (
+            "mingw-x86_64-release",
+            "  U __imp_CloseHandle\n  U __imp_CreateFileW\n",
+            "  U K32GetProcessMemoryInfo\n",
+        ),
+    ],
+)
+def test_libuv_imports_judges_a_mingw_preset_as_legacy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    preset: str,
+    nm: str,
+    direct_call: str,
+) -> None:
+    lib = _fake_libuv_data(tmp_path, monkeypatch, preset)
+    lib.write_bytes(b"!<arch>")
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: None)
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: tmp_path / "tc")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev.subprocess, "run", _fake_tool_run(nm, calls))
+    dev.cmd_libuv_imports(preset)
+    assert "inventory imports present: none" in capsys.readouterr().out
+    assert calls == [[str(tmp_path / "tc" / "bin" / "llvm-nm"), "-u", str(lib)]]
+
+    # A post-XP function called directly, not through an __imp_ slot (how
+    # mingw-w64's psapi.h declares it), must fail the check too.
+    monkeypatch.setattr(dev.subprocess, "run", _fake_tool_run(nm + direct_call))
+    with pytest.raises(SystemExit, match="still imports K32GetProcessMemoryInfo"):
+        dev.cmd_libuv_imports(preset)
+
+
+def test_libuv_imports_refuses_a_mingw_preset_where_llvm_mingw_cannot_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: "error: x86_64 Linux only")
+    with pytest.raises(SystemExit, match="x86_64 Linux only"):
+        dev.cmd_libuv_imports("mingw-i686-release")
+
+
+def test_libuv_imports_rejects_an_unknown_name_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    with pytest.raises(SystemExit, match="runs on Windows"):
+        dev.cmd_libuv_imports("nonsense")
+
+
+def test_libuv_imports_rejects_an_unknown_variant_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    with pytest.raises(SystemExit, match="unknown variant 'nonsense'"):
+        dev.cmd_libuv_imports("nonsense")
+
+
+def test_ctest_refuses_a_mingw_preset_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    ran: list[object] = []
+    monkeypatch.setattr(dev, "run", ran.append)
+    for args in (
+        ["--test-dir", "daemon/build/mingw-x86_64-release", "--output-on-failure"],
+        ["--test-dir=daemon/build/mingw-i686-release"],
+    ):
+        with pytest.raises(SystemExit, match="Windows cross-build") as exc:
+            dev.cmd_passthrough("ctest", args)
+        assert "smoke-prebuilt" in str(exc.value)
+    assert ran == []
+
+
+def test_ctest_still_runs_for_other_presets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    monkeypatch.setattr(dev, "tool", lambda name: name)
+    ran: list[Sequence[str]] = []
+    monkeypatch.setattr(dev, "run", ran.append)
+    dev.cmd_passthrough("ctest", ["--test-dir", "daemon/build/linux-debug"])
+    assert ran == [["ctest", "--test-dir", "daemon/build/linux-debug"]]
+
+
+# --- the new subcommands reach their functions --------------------------------
+
+
+def test_main_dispatches_the_mingw_subcommands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, Any]] = []
+    monkeypatch.setattr(
+        dev, "cmd_mingw_toolchain", lambda **kw: seen.append(("toolchain", kw))
+    )
+    monkeypatch.setattr(dev, "cmd_libuv_imports", lambda v: seen.append(("nm", v)))
+
+    dev.main(["mingw-toolchain", "--print-key"])
+    dev.main(["mingw-toolchain", "--print"])
+    # No argparse choices: a mingw preset is a valid libuv-imports argument.
+    dev.main(["libuv-imports", "mingw-i686-release"])
+
+    assert seen == [
+        ("toolchain", {"print_only": False, "print_key": True}),
+        ("toolchain", {"print_only": True, "print_key": False}),
+        ("nm", "mingw-i686-release"),
+    ]
+
+
+def _just_dry_run(*args: str) -> str:
+    just = shutil.which("just")
+    assert just is not None, "just must be on PATH to run this test"
+    result = subprocess.run(
+        [just, "--dry-run", *args],
+        cwd=dev.ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stderr  # `just --dry-run` prints the commands to stderr
+
+
+def test_justfile_test_c_goes_through_dev_py_ctest() -> None:
+    # The mingw refusal lives in dev.py's ctest passthrough; a recipe calling
+    # ctest directly would skip it.
+    planned = _just_dry_run("test-c", "mingw-i686-release").splitlines()
+    assert any(
+        "dev.py ctest --test-dir daemon/build/mingw-i686-release" in line
+        for line in planned
+    )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the recipe is [unix]")
+def test_justfile_mingw_toolchain_passes_its_flags() -> None:
+    planned = _just_dry_run("mingw-toolchain", "--print-key")
+    assert "dev.py mingw-toolchain --print-key" in planned

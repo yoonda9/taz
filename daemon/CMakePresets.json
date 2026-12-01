@@ -82,6 +82,38 @@
       }
     },
     {
+      "name": "mingw-base",
+      "hidden": true,
+      "inherits": "base",
+      "description": "Cross-built from Linux with the pinned llvm-mingw (clang + lld); the Windows binaries are run on Windows through `just win`, so GoogleTest discovery is deferred to test time (PRE_TEST): nothing here can run them.",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_GTEST_DISCOVER_TESTS_DISCOVERY_MODE": "PRE_TEST"
+      }
+    },
+    {
+      "name": "mingw-i686-release",
+      "displayName": "Windows Release (llvm-mingw, i686)",
+      "description": "llvm-mingw cross toolchain via `just configure`; i686 tazd.exe with the XP-class version stamps and legacy libuv.",
+      "inherits": "mingw-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "mingw-x86_64-release",
+      "displayName": "Windows Release (llvm-mingw, x86_64)",
+      "description": "llvm-mingw cross toolchain via `just configure`; x86_64 tazd.exe with the XP-class version stamps and legacy libuv.",
+      "inherits": "mingw-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
       "name": "linux-analyze",
       "displayName": "Linux Debug + GCC -fanalyzer",
       "description": "Build-only check: GCC's static analyzer over first-party code, findings are errors.",
@@ -191,6 +223,14 @@
     {
       "name": "linux-musl-aarch64-release",
       "configurePreset": "linux-musl-aarch64-release"
+    },
+    {
+      "name": "mingw-i686-release",
+      "configurePreset": "mingw-i686-release"
+    },
+    {
+      "name": "mingw-x86_64-release",
+      "configurePreset": "mingw-x86_64-release"
     },
     { "name": "linux-analyze", "configurePreset": "linux-analyze" },
     { "name": "linux-coverage", "configurePreset": "linux-coverage" },

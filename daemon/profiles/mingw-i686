@@ -1,0 +1,55 @@
+# Complete Conan host profile for mingw-i686-release — like the musl
+# profiles, it is not composed after a detected base profile (`default`):
+# the pinned llvm-mingw toolchain (clang + lld, msvcrt) is a compiler
+# `default` knows nothing about. It cross-builds a 32-bit Windows tazd.exe
+# from Linux; the result runs on Windows through `just win`.
+#
+# Mirrors daemon/profiles/mingw-x86_64 except for `arch`, the compiler triple,
+# the CPU baseline and the minimum-version stamps below (5.0 on i686, 5.2 on
+# x86_64).
+#
+# This preset gets its own Conan home (tools/dev.py's conan_env sets
+# CONAN_HOME to <cache root>/conan-mingw-i686), so its from-source packages
+# never mix with another preset's. Within that home, the package ids cover
+# the flags and the compiler paths below (tools.info.package_id:confs; the
+# paths name the toolchain release), so editing a flag or bumping the
+# toolchain rebuilds the packages instead of reusing stale ones; and `just
+# configure` starts the CMake cache over when Conan's generated toolchain
+# changes.
+#
+# tools/dev.py sets TAZ_MINGW_TOOLCHAIN to the toolchain directory (fetching
+# it first if needed) before every Conan invocation on this preset; an unset
+# variable would render "None/bin/..." below.
+[settings]
+os=Windows
+arch=x86
+compiler=clang
+compiler.version=23
+compiler.libcxx=libc++
+compiler.cppstd=17
+
+[options]
+*:shared=False
+# The libuv series that loads and runs without anything newer than XP.
+libuv/*:legacy_fallbacks=True
+
+[conf]
+# Must match the generator in daemon/CMakePresets.json.
+tools.cmake.cmaketoolchain:generator=Ninja
+tools.cmake.cmaketoolchain:system_name=Windows
+tools.build:compiler_executables={"c": "{{ os.getenv('TAZ_MINGW_TOOLCHAIN') }}/bin/i686-w64-mingw32-clang", "cpp": "{{ os.getenv('TAZ_MINGW_TOOLCHAIN') }}/bin/i686-w64-mingw32-clang++", "rc": "{{ os.getenv('TAZ_MINGW_TOOLCHAIN') }}/bin/i686-w64-mingw32-windres"}
+# The CPU baseline is SSE2 (pentium4), pinned so a toolchain bump cannot
+# raise it; it is clang's i686 default today, so the code does not change.
+# -D_TIME_BITS=64 is a C-only flag: no time_t crosses the C/C++ boundary
+# (tazd's Windows C code asserts it is 64-bit), and in cxxflags it breaks the
+# i686 C++ link against the prebuilt libc++.
+tools.build:cflags=["-march=pentium4", "-mtune=generic", "-D__USE_MINGW_ANSI_STDIO=1", "-D_TIME_BITS=64"]
+tools.build:cxxflags=["-march=pentium4", "-mtune=generic", "-D__USE_MINGW_ANSI_STDIO=1"]
+# -static keeps libc++/libunwind out of the DLL set. Every link flag lives
+# here: a CMAKE_EXE_LINKER_FLAGS in a preset or on the command line would
+# replace this list and drop -static. The stamps are mandatory: lld defaults
+# the OS and subsystem versions to 6.0, which XP and 2003 refuse to load.
+# No -municode (main.c uses main, not wmain) and no LTO.
+tools.build:exelinkflags=["-static", "-Wl,--major-os-version=5,--minor-os-version=0,--major-subsystem-version=5,--minor-subsystem-version=0"]
+# Puts the flags and compiler paths above into every package id (see top).
+tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags", "tools.build:defines", "tools.build:sharedlinkflags", "tools.build:exelinkflags", "tools.build:compiler_executables"]

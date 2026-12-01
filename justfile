@@ -51,6 +51,13 @@ proto-check:
 musl-toolchain arch="x86_64":
     {{ dev }} musl-toolchain {{ arch }}
 
+# Fetch (or verify the cache of) the pinned llvm-mingw toolchain that cross-builds the
+# mingw-* presets; prints its directory, a no-op once it is cached. Flags: --print
+# (no progress output), --print-key (the CI cache key, no fetch)
+[unix]
+mingw-toolchain *flags:
+    {{ dev }} mingw-toolchain {{ flags }}
+
 # Develop the libuv patch series: `import` (default) rebuilds the scratch git tree in
 # out/libuv-patches/ from the recipe; `export` writes its commits back to the recipe;
 # `check` proves the series is neutral with the TAZ macros undefined
@@ -64,9 +71,9 @@ libuv-patches mode="import" *flags:
 libuv-test variant="stock" *flags:
     {{ dev }} libuv-test {{ variant }} {{ flags }}
 
-# Check a built libuv static lib (variant: stock|legacy|forced) for post-XP imports.
-# Windows only, after `just win libuv-test <variant> --build-only`:
-# `just win libuv-imports legacy`
+# Check a built libuv static lib for post-XP imports. On Windows the argument is a
+# variant (stock|legacy|forced), after `just win libuv-test <variant> --build-only`:
+# `just win libuv-imports legacy`. On Linux it is a mingw preset, after `just build`.
 libuv-imports variant="stock":
     {{ dev }} libuv-imports {{ variant }}
 
