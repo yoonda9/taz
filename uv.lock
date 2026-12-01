@@ -307,7 +307,7 @@ wheels = [
 
 [[package]]
 name = "conan"
-version = "2.32.0"
+version = "2.34.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "colorama" },
@@ -315,14 +315,14 @@ dependencies = [
     { name = "fasteners" },
     { name = "jinja2" },
     { name = "patch-ng" },
-    { name = "python-dateutil" },
     { name = "pyyaml" },
     { name = "requests" },
+    { name = "truststore" },
     { name = "urllib3" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/39/aa/f21a687ac0fdd8261ba4ea727dabbe5e58f178278e17786e86c4793b7e70/conan-2.32.0.tar.gz", hash = "sha256:59a033862bc46f99c4e4fd72c2741f44b8742377864ba33b28a698cd7361471e", size = 601788, upload-time = "2026-08-31T11:21:57.107Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/63/d5/d7d5bd89e5870923be85940bf63885fc0b80d2c347ea236325003488a8e1/conan-2.34.0.tar.gz", hash = "sha256:9c65681300550638be20a25908673b8683533e8fc2dbbdac38ea0d9642a8124d", size = 612999, upload-time = "2026-10-28T11:55:47.006Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8d/18/313667d09223a9deca30eb9fd5f9d3636ddc6c6ba841d863a603c14581b0/conan-2.32.0-py3-none-any.whl", hash = "sha256:9ce550b3d6a6496250624cb7f8bb625a79227f4db48a332f04ffcd16a75909a9", size = 742461, upload-time = "2026-08-31T11:21:55.612Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/12/c1e94f9c47eda7276a4d6c21e757e46a8c77f64e96f652f7f7849a973cf3/conan-2.34.0-py3-none-any.whl", hash = "sha256:4e268bb9ad38614141c7274a769c7226122e3660e4d5eb545a0c7f7170b53272", size = 750722, upload-time = "2026-10-28T11:55:45.076Z" },
 ]
 
 [[package]]
@@ -1075,18 +1075,6 @@ wheels = [
 ]
 
 [[package]]
-name = "python-dateutil"
-version = "2.9.0.post0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "six" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/66/c0/0c8b6ad9f17a802ee498c46e004a0eb49bc148f2fd230864601a86dcf6db/python-dateutil-2.9.0.post0.tar.gz", hash = "sha256:37dd54208da7e1cd875388217d5e00ebd4179249f90fb72437e91a35459a0ad3", size = 342432, upload-time = "2024-03-01T18:36:20.211Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/ec/57/56b9bcc3c9c6a792fcbaf139543cee77261f3651ca9da0c93f5c1221264b/python_dateutil-2.9.0.post0-py2.py3-none-any.whl", hash = "sha256:a8b2bc7bffae282281c8140a97d3aa9c14da0b136dfe83f850eea9a5f7470427", size = 229892, upload-time = "2024-03-01T18:36:18.57Z" },
-]
-
-[[package]]
 name = "pyyaml"
 version = "6.0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1222,7 +1210,7 @@ dev = [
     { name = "clang-format", specifier = ">=23,<24" },
     { name = "clang-tidy", specifier = ">=22,<23" },
     { name = "cmakelang", specifier = ">=0.6.13" },
-    { name = "conan", specifier = ">=2.32.0,<3" },
+    { name = "conan", specifier = ">=2.34.0,<3" },
     { name = "gcovr", specifier = ">=8.6" },
     { name = "grpcio-tools", specifier = ">=1.84.0" },
     { name = "mypy", specifier = ">=2.3.1" },
@@ -1249,6 +1237,15 @@ dependencies = [
 requires-dist = [
     { name = "google-crc32c", specifier = ">=1.9.0" },
     { name = "protobuf", specifier = ">=7" },
+]
+
+[[package]]
+name = "truststore"
+version = "0.10.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/9f/c5201d42a484c061e528825fc8e2d565f5abd50a4ced6fb7d29c4ec99b2b/truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd", size = 28091, upload-time = "2026-10-12T22:27:31.808Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c", size = 19017, upload-time = "2026-10-12T22:27:30.377Z" },
 ]
 
 [[package]]

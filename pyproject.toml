@@ -46,7 +46,7 @@ dev = [
     "protobuf>=7",
     "gcovr>=8.6",
     "pytest-cov>=7.1",
-    "conan>=2.32.0,<3",
+    "conan>=2.34.0,<3",
     "psutil>=7.2.2",
     "types-psutil>=7.2.2.20260906",
 ]
