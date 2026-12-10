@@ -1702,6 +1702,41 @@ def test_release_artifacts_cover_the_new_musl_arches() -> None:
     assert dev.RELEASE_ARTIFACTS["linux-musl-aarch64-release"] == "taz-linux-aarch64"
 
 
+def test_release_artifacts_cover_the_mingw_presets() -> None:
+    assert dev.RELEASE_ARTIFACTS["mingw-i686-release"] == "taz-windows-x86"
+    assert dev.RELEASE_ARTIFACTS["mingw-x86_64-release"] == "taz-windows-x64-legacy"
+
+
+@pytest.mark.parametrize(
+    ("preset", "artifact"),
+    [
+        ("mingw-i686-release", "taz-windows-x86"),
+        ("mingw-x86_64-release", "taz-windows-x64-legacy"),
+    ],
+)
+@pytest.mark.parametrize("on_windows", [False, True])
+def test_release_bundle_of_a_mingw_preset_ships_tazd_exe_from_any_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    preset: str,
+    artifact: str,
+    on_windows: bool,
+) -> None:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "IS_WINDOWS", on_windows)
+    binary_dir = tmp_path / "daemon" / "build" / preset
+    binary_dir.mkdir(parents=True)
+    (binary_dir / "tazd.exe").write_bytes(b"MZ fake cross build")
+    (tmp_path / "LICENSE").write_text("licence text\n")
+    (tmp_path / "THIRD_PARTY_NOTICES").write_text("notices text\n")
+
+    dev.cmd_release_bundle(preset)
+    dev.cmd_verify_release_bundle(preset)
+
+    shipped = tmp_path / "out" / "release" / artifact / "tazd.exe"
+    assert shipped.read_bytes() == b"MZ fake cross build"
+
+
 def test_release_bundle_rejects_non_release_preset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1885,6 +1920,212 @@ def test_third_party_notices_mentions_every_musl_toolchain() -> None:
         assert toolchain.name in notices, (
             f"{toolchain.name} missing from THIRD_PARTY_NOTICES"
         )
+
+
+def test_third_party_notices_header_scopes_each_runtime() -> None:
+    notices = (dev.ROOT / "THIRD_PARTY_NOTICES").read_text(encoding="utf-8")
+    header = " ".join(notices.split("\n=====", 2)[1].split())
+    # The title underline is the first split; the header text follows it.
+    assert (
+        "The musl section applies only to the Linux binaries (`taz-linux-x64`, "
+        "`taz-linux-i686`, `taz-linux-aarch64`)" in header
+    )
+    assert "`taz-windows-x64` links the MSVC CRT" in header
+    assert (
+        "`taz-windows-x86` and `taz-windows-x64-legacy` link the mingw-w64 runtime"
+        in header
+    )
+    assert "compiler-rt's builtins" in header
+    assert "Apache-2.0 WITH LLVM-exception" in header
+    assert "-- COPYRIGHT (Linux binaries only)\n" in notices
+
+
+def test_third_party_notices_names_the_pinned_llvm_mingw() -> None:
+    notices = (dev.ROOT / "THIRD_PARTY_NOTICES").read_text(encoding="utf-8")
+    assert dev.MINGW_TOOLCHAIN.name in notices
+
+
+# --- notices-check -----------------------------------------------------------
+
+# Trailing blanks and a non-ASCII byte, as the toolchain's own file has.
+RUNTIME_NOTICE = (
+    "MinGW-w64 runtime licensing\n"
+    "========================\n"
+    "Copyright (c) 2002 Someone \n"
+    " \t \n"
+    "Copyright \u00a9 2005 Someone else\n"
+).encode()
+
+
+def _notices_with(
+    section_body: bytes,
+    *,
+    title: str | None = None,
+    toolchain: str = "toolchain",
+    last: bool = False,
+) -> bytes:
+    """THIRD_PARTY_NOTICES with the mingw-w64 section holding the line that
+    names `toolchain`, then `section_body`; another section follows unless
+    `last`."""
+    rule = b"=" * 78 + b"\n"
+    heading = (title or dev.MINGW_NOTICE_TITLE).encode() + b"\n"
+    notices: bytes = (
+        b"header\n\n"
+        + rule
+        + heading
+        + rule
+        + dev.mingw_notice_section(toolchain, section_body)
+    )
+    return notices if last else notices + b"\n\n" + rule + b"musl\n" + rule
+
+
+def _fake_notice_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    notices: bytes,
+    *,
+    i686: bytes = RUNTIME_NOTICE,
+    x86_64: bytes = RUNTIME_NOTICE,
+) -> None:
+    toolchain = tmp_path / "toolchain"
+    for arch, data in (("i686", i686), ("x86_64", x86_64)):
+        directory = toolchain / f"{arch}-w64-mingw32" / "share" / "mingw32"
+        directory.mkdir(parents=True)
+        (directory / "COPYING.MinGW-w64-runtime.txt").write_bytes(data)
+    (tmp_path / "THIRD_PARTY_NOTICES").write_bytes(notices)
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: toolchain)
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_notices_check_passes_on_a_verbatim_section(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    last: bool,
+) -> None:
+    _fake_notice_tree(tmp_path, monkeypatch, _notices_with(RUNTIME_NOTICE, last=last))
+    dev.cmd_notices_check()
+    assert "matches" in capsys.readouterr().out
+
+
+def test_notices_check_fails_without_the_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The text alone, under another title, is not the scoped section.
+    notices = _notices_with(RUNTIME_NOTICE, title="something else")
+    _fake_notice_tree(tmp_path, monkeypatch, notices)
+    with pytest.raises(SystemExit, match="no section titled"):
+        dev.cmd_notices_check()
+
+
+# The section's first four lines name the toolchain, so the notice's line N
+# is the section's line N + 4.
+@pytest.mark.parametrize(
+    ("old", "new", "line"),
+    [
+        (b"Someone else", b"Someone Else", 9),
+        # A whitespace-trimming editor or hook.
+        (b"Someone \n", b"Someone\n", 7),
+    ],
+)
+def test_notices_check_fails_on_an_altered_byte_and_names_the_line(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    old: bytes,
+    new: bytes,
+    line: int,
+) -> None:
+    altered = RUNTIME_NOTICE.replace(old, new)
+    assert altered != RUNTIME_NOTICE
+    _fake_notice_tree(tmp_path, monkeypatch, _notices_with(altered))
+    with pytest.raises(SystemExit, match=f"section line {line} is "):
+        dev.cmd_notices_check()
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize(
+    "upstream",
+    [
+        # A toolchain bump whose notice lost its last or its first line: the
+        # longer text still shipped must fail, not pass as containing it.
+        RUNTIME_NOTICE.rsplit(b"\n", 2)[0] + b"\n",
+        RUNTIME_NOTICE.split(b"\n", 1)[1],
+    ],
+)
+def test_notices_check_fails_when_the_upstream_notice_shrinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, upstream: bytes, last: bool
+) -> None:
+    notices = _notices_with(RUNTIME_NOTICE, last=last)
+    _fake_notice_tree(tmp_path, monkeypatch, notices, i686=upstream, x86_64=upstream)
+    with pytest.raises(SystemExit, match=r"section (line|extra text)"):
+        dev.cmd_notices_check()
+
+
+@pytest.mark.parametrize(
+    "notices",
+    [
+        _notices_with(RUNTIME_NOTICE + b"\nAn added paragraph.\n"),
+        _notices_with(RUNTIME_NOTICE + b"\nAn added paragraph.\n", last=True),
+        _notices_with(b"Before the notice.\n" + RUNTIME_NOTICE),
+    ],
+)
+def test_notices_check_fails_on_text_added_to_the_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, notices: bytes
+) -> None:
+    _fake_notice_tree(tmp_path, monkeypatch, notices)
+    with pytest.raises(SystemExit, match="mingw-w64 section of THIRD_PARTY_NOTICES"):
+        dev.cmd_notices_check()
+
+
+def test_notices_check_fails_on_another_toolchains_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notices = _notices_with(RUNTIME_NOTICE, toolchain="llvm-mingw-20250101")
+    _fake_notice_tree(tmp_path, monkeypatch, notices)
+    with pytest.raises(SystemExit, match=r"section line 3 is .\(llvm-mingw-20250101"):
+        dev.cmd_notices_check()
+
+
+def test_notices_check_does_not_look_past_its_own_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    notices = _notices_with(b"gone\n") + RUNTIME_NOTICE
+    _fake_notice_tree(tmp_path, monkeypatch, notices)
+    with pytest.raises(SystemExit, match="mingw-w64 section of THIRD_PARTY_NOTICES"):
+        dev.cmd_notices_check()
+
+
+def test_first_difference_compares_lines_as_bytes() -> None:
+    # Both bytes are invalid UTF-8, so decoded they would look the same.
+    why = dev._first_difference(b"a\n b\xff\n", b"a\n b\xfe\n")
+    assert why.startswith("line 2 is ")
+    assert "\\xfe" in why
+    assert "\\xff" in why
+    assert dev._first_difference(b"a\n", b"a\nb\n") == "extra text after line 1: 'b\\n'"
+    assert (
+        dev._first_difference(b"a\nb\n", b"a\n") == "line 2 is missing: expected 'b\\n'"
+    )
+
+
+def test_notices_check_fails_when_the_two_arches_ship_different_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_notice_tree(
+        tmp_path,
+        monkeypatch,
+        _notices_with(RUNTIME_NOTICE),
+        i686=RUNTIME_NOTICE + b"i686 only\n",
+    )
+    with pytest.raises(SystemExit, match="i686 and x86_64"):
+        dev.cmd_notices_check()
+
+
+def test_notices_check_is_a_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(dev, "cmd_notices_check", lambda: calls.append(True))
+    dev.main(["notices-check"])
+    assert calls == [True]
 
 
 # --- test-py-system (SYSTEM lane) --------------------------------------------
@@ -5461,3 +5702,135 @@ def test_mingw_forced_accepts_what_the_msvc_forced_run_accepts(arch: str) -> Non
     mingw = dev.LIBUV_TEST_ACCEPTED[("Windows", f"mingw-{arch}", "forced")]
     assert mingw == msvc
     assert "udp_open" in mingw
+
+
+# --- ci.yml: the mingw build -> test pair --------------------------------------
+
+_MINGW_PRESETS = ["mingw-i686-release", "mingw-x86_64-release"]
+
+
+def _ci_job(name: str) -> dict[str, Any]:
+    workflow = yaml.safe_load(
+        (dev.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    job: dict[str, Any] = workflow["jobs"][name]
+    return job
+
+
+def _uploads(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        step["with"]["name"]: step
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/upload-artifact@")
+    }
+
+
+@pytest.mark.parametrize("name", ["windows-legacy-build", "windows-legacy-test"])
+def test_ci_mingw_jobs_cover_both_presets_under_their_release_names(name: str) -> None:
+    entries = _ci_job(name)["strategy"]["matrix"]["include"]
+    assert {e["preset"]: e["artifact"] for e in entries} == {
+        p: dev.RELEASE_ARTIFACTS[p] for p in _MINGW_PRESETS
+    }
+    for entry in entries:
+        assert entry["preset"] == f"mingw-{entry['arch']}-release"
+
+
+_BUILT = "${{ !cancelled() && steps.build.outcome == 'success' }}"
+
+
+def _runs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The job's `run:` steps by their command."""
+    return {step["run"]: step for step in job["steps"] if "run" in step}
+
+
+def test_ci_mingw_build_uploads_exactly_what_test_prebuilt_requires() -> None:
+    upload = _uploads(_ci_job("windows-legacy-build"))["${{ matrix.artifact }}-build"]
+    root = "daemon/build/${{ matrix.preset }}/"
+    paths = [line.strip() for line in upload["with"]["path"].splitlines()]
+    assert sorted(filter(None, paths)) == sorted(
+        root + f
+        for f in (
+            *dev.build_tree_files(dev.TEST_PREBUILT_LIBUV_DEFAULT),
+            "LICENSE",
+            "THIRD_PARTY_NOTICES",
+        )
+    )
+    # .taz-source is a dot-file, which the action drops by default.
+    assert upload["with"]["include-hidden-files"] is True
+    assert upload["with"]["if-no-files-found"] == "error"
+    assert upload["if"] == (
+        "${{ !cancelled() && steps.libuv-runner.outcome == 'success' }}"
+    )
+
+
+def test_ci_mingw_build_checks_every_binary_before_handing_it_on() -> None:
+    build = _ci_job("windows-legacy-build")
+    runs = _runs(build)
+    steps = {step["id"]: step for step in build["steps"] if "id" in step}
+    assert steps["build"]["run"] == "just build ${{ matrix.preset }}"
+    for check in (
+        "just verify-static ${{ matrix.preset }}",
+        "just libuv-imports ${{ matrix.preset }}",
+    ):
+        assert runs[check]["if"] == _BUILT
+    assert runs["just notices-check"]["if"] == (
+        "${{ !cancelled() && steps.deps.outcome == 'success' }}"
+    )
+    assert steps["libuv-runner"]["run"] == (
+        "just libuv-test legacy --preset ${{ matrix.preset }}"
+    )
+    assert steps["libuv-runner"]["if"] == _BUILT
+    copy = runs["cp LICENSE THIRD_PARTY_NOTICES daemon/build/${{ matrix.preset }}/"]
+    assert copy["if"] == _BUILT
+
+
+def test_ci_mingw_staging_binary_ships_with_its_notices() -> None:
+    upload = _uploads(_ci_job("windows-legacy-build"))["${{ matrix.artifact }}-staging"]
+    root = "daemon/build/${{ matrix.preset }}/"
+    paths = sorted(filter(None, map(str.strip, upload["with"]["path"].splitlines())))
+    assert paths == sorted(
+        root + f for f in ("tazd.exe", "LICENSE", "THIRD_PARTY_NOTICES")
+    )
+    assert upload["if"] == _BUILT
+
+
+def test_ci_mingw_release_bundle_waits_for_every_suite() -> None:
+    build, test = _ci_job("windows-legacy-build"), _ci_job("windows-legacy-test")
+    # The build job has run nothing yet, so it must not publish a release name.
+    assert "${{ matrix.artifact }}" not in _uploads(build)
+    assert test["needs"] == "windows-legacy-build"
+    steps = {step["id"]: step for step in test["steps"] if "id" in step}
+    assert steps["tests"]["run"].startswith("just test-prebuilt ${{ matrix.preset }}")
+    assert "if" not in steps["tests"]
+    # Exactly: `always() || ...` or a missing `success` would publish a binary
+    # whose suites failed.
+    assert steps["release-bundle"]["if"] == (
+        "${{ !cancelled() && steps.tests.outcome == 'success' }}"
+    )
+    # Through dev.py: the recipe would build, and this runner has no toolchain.
+    assert steps["release-bundle"]["run"] == (
+        "uv run python tools/dev.py release-bundle ${{ matrix.preset }}"
+    )
+    assert steps["release-verify-bundle"]["if"] == (
+        "${{ !cancelled() && steps.release-bundle.outcome == 'success' }}"
+    )
+    assert steps["release-verify-bundle"]["run"] == (
+        "just verify-release-bundle ${{ matrix.preset }}"
+    )
+    upload = _uploads(test)["${{ matrix.artifact }}"]
+    assert upload["if"] == (
+        "${{ !cancelled() && steps.release-verify-bundle.outcome == 'success' }}"
+    )
+    assert upload["with"]["path"] == "out/release/${{ matrix.artifact }}"
+
+
+def test_ci_aarch64_runs_the_unit_tests_even_when_the_format_check_fails() -> None:
+    step = next(
+        s
+        for s in _ci_job("linux-arm-test")["steps"]
+        if s.get("name") == "C unit tests (native aarch64)"
+    )
+    script = step["run"]
+    assert '(cd "$d" && ./taz_test_format) || status=1' in script
+    assert '(cd "$d" && ./taz_tests) || status=1' in script
+    assert script.rstrip().endswith('exit "$status"')

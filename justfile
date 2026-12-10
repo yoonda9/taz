@@ -58,6 +58,12 @@ musl-toolchain arch="x86_64":
 mingw-toolchain *flags:
     {{ dev }} mingw-toolchain {{ flags }}
 
+# Fail unless THIRD_PARTY_NOTICES carries the pinned llvm-mingw's mingw-w64
+# runtime notice verbatim
+[unix]
+notices-check:
+    {{ dev }} notices-check
+
 # Develop the libuv patch series: `import` (default) rebuilds the scratch git tree in
 # out/libuv-patches/ from the recipe; `export` writes its commits back to the recipe;
 # `check` proves the series is neutral with the TAZ macros undefined

@@ -61,6 +61,8 @@ Subcommands:
     verify-static PRESET check a preset's already-built daemon binary is
                          fully static (ELF/dumpbin checks, NSS source guard,
                          and on Linux a FROM-scratch docker smoke run)
+    notices-check        fail unless THIRD_PARTY_NOTICES carries the pinned
+                         llvm-mingw's runtime notice verbatim
     release-bundle PRESET   copy a release preset's binary, sha256 file,
                          LICENSE and THIRD_PARTY_NOTICES into out/release/
     verify-release-bundle PRESET   check an already-bundled release artifact's
@@ -4476,6 +4478,89 @@ def cmd_verify_static(preset: str, *, smoke: bool = True) -> None:
 
 
 # ---------------------------------------------------------------------------
+# notices-check: the shipped mingw-w64 notice is the pinned toolchain's
+# ---------------------------------------------------------------------------
+MINGW_NOTICE_FILE = "COPYING.MinGW-w64-runtime.txt"
+MINGW_NOTICE_TITLE = (
+    f"mingw-w64 runtime -- {MINGW_NOTICE_FILE} "
+    "(taz-windows-x86 and taz-windows-x64-legacy only)"
+)
+# The line above and below each section title in THIRD_PARTY_NOTICES.
+NOTICE_RULE = b"=" * 78 + b"\n"
+
+
+def mingw_notice_section(toolchain_name: str, text: bytes) -> bytes:
+    """The body THIRD_PARTY_NOTICES' mingw-w64 section must have exactly:
+    the line naming the pinned toolchain, then its runtime notice."""
+    preamble = (
+        "\nReproduced verbatim from the pinned llvm-mingw toolchain\n"
+        f"({toolchain_name}):\n\n"
+    )
+    return preamble.encode() + text
+
+
+def _first_difference(want: bytes, have: bytes) -> str:
+    """Where `have` first departs from `want` (which differ), line by line;
+    the lines are compared as bytes and shown decoded."""
+    want_lines = want.splitlines(keepends=True)
+    have_lines = have.splitlines(keepends=True)
+
+    def show(line: bytes) -> str:
+        return repr(line.decode(errors="backslashreplace"))
+
+    for number, line in enumerate(want_lines, 1):
+        if number > len(have_lines):
+            return f"line {number} is missing: expected {show(line)}"
+        if have_lines[number - 1] != line:
+            got = show(have_lines[number - 1])
+            return f"line {number} is {got}, expected {show(line)}"
+    extra = have_lines[len(want_lines)]
+    return f"extra text after line {len(want_lines)}: {show(extra)}"
+
+
+def cmd_notices_check() -> None:
+    """Fail unless THIRD_PARTY_NOTICES' mingw-w64 section is exactly the line
+    naming the pinned toolchain, then that toolchain's runtime notice.
+
+    Compared as bytes: the licence text ships verbatim, trailing blanks
+    included. Exactly, so that a notice that loses text upstream is caught
+    too.
+    """
+    toolchain = ensure_mingw_toolchain(quiet=True)
+    texts = {
+        arch: (
+            toolchain / f"{arch}-w64-mingw32" / "share" / "mingw32" / MINGW_NOTICE_FILE
+        ).read_bytes()
+        for arch in MINGW_ARCHES
+    }
+    if len(set(texts.values())) != 1:
+        sys.exit(
+            f"error: the i686 and x86_64 copies of {MINGW_NOTICE_FILE} differ in "
+            f"{toolchain}; THIRD_PARTY_NOTICES needs a section for each"
+        )
+    expected = mingw_notice_section(toolchain.name, texts[MINGW_ARCHES[0]])
+
+    notices = (ROOT / "THIRD_PARTY_NOTICES").read_bytes()
+    heading = NOTICE_RULE + MINGW_NOTICE_TITLE.encode() + b"\n" + NOTICE_RULE
+    _, found, rest = notices.partition(heading)
+    if not found:
+        sys.exit(
+            f"error: THIRD_PARTY_NOTICES has no section titled {MINGW_NOTICE_TITLE!r}"
+        )
+    section, following, _ = rest.partition(NOTICE_RULE)
+    # A section further down is set off by two blank lines.
+    if following:
+        expected += b"\n\n"
+    if section != expected:
+        sys.exit(
+            "error: the mingw-w64 section of THIRD_PARTY_NOTICES is not the "
+            f"pinned {toolchain.name}'s {MINGW_NOTICE_FILE} (after the line "
+            f"naming the toolchain): section {_first_difference(expected, section)}"
+        )
+    print(f"THIRD_PARTY_NOTICES matches {toolchain.name}'s {MINGW_NOTICE_FILE}")
+
+
+# ---------------------------------------------------------------------------
 # release-bundle
 # ---------------------------------------------------------------------------
 RELEASE_ARTIFACTS = {
@@ -4483,6 +4568,8 @@ RELEASE_ARTIFACTS = {
     "linux-musl-i686-release": "taz-linux-i686",
     "linux-musl-aarch64-release": "taz-linux-aarch64",
     "windows-release": "taz-windows-x64",
+    "mingw-i686-release": "taz-windows-x86",
+    "mingw-x86_64-release": "taz-windows-x64-legacy",
 }
 
 
@@ -4795,6 +4882,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--build-dir", type=Path, required=True)
     sub.add_parser("cppcheck")
     sub.add_parser("check-formats")
+    sub.add_parser("notices-check")
     p = sub.add_parser("cmake-format")
     p.add_argument("--check", action="store_true")
     sub.add_parser("proto-breaking")
@@ -4889,6 +4977,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_cppcheck()
         case "check-formats":
             cmd_check_formats()
+        case "notices-check":
+            cmd_notices_check()
         case "cmake-format":
             cmd_cmake_format(args.check)
         case "proto-breaking":

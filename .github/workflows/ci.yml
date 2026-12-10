@@ -15,6 +15,10 @@ name: CI
 # The `release` check builds the static release preset (musl on Linux, /MT on
 # Windows), runs the full test suite against that binary, verifies it is
 # fully static and uploads it as a workflow artifact on every push.
+#
+# The legacy Windows binaries (mingw, XP-capable) are cross-built on Linux by
+# windows-legacy-build and tested on Windows by windows-legacy-test, which
+# uploads taz-windows-x86 / taz-windows-x64-legacy only if every suite passed.
 on:
   push:
   workflow_dispatch:
@@ -440,7 +444,11 @@ jobs:
             test -f "$d/$exe" || { echo "missing $exe in artifact"; exit 1; }
             chmod +x "$d/$exe"
           done
-          (cd "$d" && ./taz_test_format && ./taz_tests)
+          # Both run, so a format failure does not hide the unit tests' result.
+          status=0
+          (cd "$d" && ./taz_test_format) || status=1
+          (cd "$d" && ./taz_tests) || status=1
+          exit "$status"
 
       - name: Python unit + integration tests (native aarch64 daemon)
         run: |
@@ -601,3 +609,219 @@ jobs:
         with:
           name: taz-windows-x64
           path: out/release/taz-windows-x64
+
+  # The two Windows legacy binaries are cross-built here with the pinned
+  # llvm-mingw, then tested on a Windows runner by windows-legacy-test. Nothing
+  # on this runner can execute them, so this job publishes no release artifact:
+  # only the test set for the next job, and tazd.exe under a -staging name.
+  windows-legacy-build:
+    name: Windows legacy ${{ matrix.arch }} (cross-build on Linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            preset: mingw-i686-release
+            artifact: taz-windows-x86
+          - arch: x86_64
+            preset: mingw-x86_64-release
+            artifact: taz-windows-x64-legacy
+    env:
+      TAZ_CI_CONAN_PRESET: ${{ matrix.preset }}
+      TAZ_CACHE_DIR: ~/.cache/taz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 0 # hatch-vcs derives the client version from tags
+          persist-credentials: false
+
+      - name: Install pinned tools
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install_args: uv just prek cmake ninja
+
+      - run: just setup
+
+      # Same rationale as the linux job's toolchain cache: on disk before
+      # `just deps`, keyed on the pinned tarball hash, saved right after the
+      # fetch.
+      - name: Toolchain cache key
+        id: toolchain-key
+        run: |
+          key=$(just mingw-toolchain --print-key)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore llvm-mingw toolchain
+        id: toolchain-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/taz/toolchains
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Fetch llvm-mingw toolchain
+        run: just mingw-toolchain
+
+      - name: Save llvm-mingw toolchain
+        if: steps.toolchain-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/taz/toolchains
+          key: ${{ steps.toolchain-key.outputs.key }}
+
+      - name: Conan cache key
+        id: conan-key
+        run: |
+          key=$(uv run python tools/dev.py conan-cache-key ${{ matrix.preset }})
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Conan packages
+        id: conan-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/taz/conan-mingw-${{ matrix.arch }}/p
+          key: ${{ steps.conan-key.outputs.key }}
+
+      - id: deps
+        run: just deps ${{ matrix.preset }}
+
+      - name: Trim Conan packages
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        run: uv run python tools/dev.py conan-cache-trim ${{ matrix.preset }}
+
+      - name: Save Conan packages
+        if: steps.conan-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/taz/conan-mingw-${{ matrix.arch }}/p
+          key: ${{ steps.conan-key.outputs.key }}
+
+      - id: build
+        run: just build ${{ matrix.preset }}
+
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just verify-static ${{ matrix.preset }}
+
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just libuv-imports ${{ matrix.preset }}
+
+      # THIRD_PARTY_NOTICES against the toolchain's own file, so a toolchain
+      # bump that changes it goes red here.
+      - if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: just notices-check
+
+      # libuv's own test runner, compiled like the shipped libuv; the Windows
+      # job runs it.
+      - id: libuv-runner
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just libuv-test legacy --preset ${{ matrix.preset }}
+
+      # The binaries below are statically linked (mingw-w64 runtime, libuv),
+      # so their notices travel with them, copied into the build directory to
+      # keep each artifact's common ancestor there.
+      - name: Copy the notices next to the binaries
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cp LICENSE THIRD_PARTY_NOTICES daemon/build/${{ matrix.preset }}/
+
+      # What `just test-prebuilt` needs. The artifact flattens to its common
+      # ancestor (the preset's build directory), so the test job downloads it
+      # back there. Each .taz-source names the commit its binaries were built
+      # from.
+      - name: Upload the test set
+        if: ${{ !cancelled() && steps.libuv-runner.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}-build
+          path: |
+            daemon/build/${{ matrix.preset }}/LICENSE
+            daemon/build/${{ matrix.preset }}/THIRD_PARTY_NOTICES
+            daemon/build/${{ matrix.preset }}/tazd.exe
+            daemon/build/${{ matrix.preset }}/.taz-source
+            daemon/build/${{ matrix.preset }}/tests/taz_tests.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_sleeper.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_grandchild.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_treeparent.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_exiter.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_format.exe
+            daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a.exe
+            daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a_no_ext
+            daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/.taz-source
+          include-hidden-files: true
+          if-no-files-found: error
+
+      # For trying the binary of a run whose tests fail; not a release.
+      - name: Upload the untested tazd.exe
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}-staging
+          path: |
+            daemon/build/${{ matrix.preset }}/LICENSE
+            daemon/build/${{ matrix.preset }}/THIRD_PARTY_NOTICES
+            daemon/build/${{ matrix.preset }}/tazd.exe
+          if-no-files-found: error
+
+  # Runs every suite against the binaries windows-legacy-build produced (the
+  # i686 one under WOW64), and publishes a release artifact only if all of them
+  # passed. No compiler or build here.
+  windows-legacy-test:
+    name: Windows legacy ${{ matrix.arch }} (test, release)
+    runs-on: windows-2025
+    timeout-minutes: 35
+    needs: windows-legacy-build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: i686
+            preset: mingw-i686-release
+            artifact: taz-windows-x86
+          - arch: x86_64
+            preset: mingw-x86_64-release
+            artifact: taz-windows-x64-legacy
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          fetch-depth: 0 # hatch-vcs derives the client version from tags
+          persist-credentials: false
+
+      - name: Install pinned tools
+        uses: jdx/mise-action@c2a87611a18de5b3828c5652fe268e992400cb5c # v4.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install_args: uv just
+
+      # Only the Python client + test deps; no C toolchain, Conan or build.
+      - name: Install the Python environment
+        run: uv sync --group dev
+
+      - name: Download the test set
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: ${{ matrix.artifact }}-build
+          path: daemon/build/${{ matrix.preset }}
+
+      # The C tests, the Python suite, the SYSTEM lane and libuv's suite. The
+      # lane's timeout leaves it time to print its log within the job's.
+      - id: tests
+        run: just test-prebuilt ${{ matrix.preset }} --timeout 420
+
+      # Only a binary that passed every suite is published. Through dev.py:
+      # the `release-bundle` recipe would build first.
+      - id: release-bundle
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        run: uv run python tools/dev.py release-bundle ${{ matrix.preset }}
+
+      - id: release-verify-bundle
+        if: ${{ !cancelled() && steps.release-bundle.outcome == 'success' }}
+        run: just verify-release-bundle ${{ matrix.preset }}
+
+      - if: ${{ !cancelled() && steps.release-verify-bundle.outcome == 'success' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}
+          path: out/release/${{ matrix.artifact }}

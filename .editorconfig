@@ -8,6 +8,10 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
+# Licence texts are shipped verbatim.
+[THIRD_PARTY_NOTICES]
+trim_trailing_whitespace = false
+
 # git format-patch output: trailing whitespace is part of a patch.
 [*.patch]
 trim_trailing_whitespace = false
