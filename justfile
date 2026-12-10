@@ -67,7 +67,10 @@ libuv-patches mode="import" *flags:
 # Build the recipe's libuv series (variant: stock|legacy|forced) and run its own
 # suite one test at a time; compiler and runner output goes to
 # out/libuv-test/<variant>/*.log, stdout gets a summary.
-# Flags: --build-only, --baseline PATH, --jobs N
+# Flags: --build-only, --baseline PATH, --jobs N, --preset MINGW_PRESET
+# (cross-builds the runner on Linux into daemon/build/<preset>/libuv-test/<variant>/,
+# with libuv's asserts on and a .taz-source stamp; on Windows runs that prebuilt
+# runner, logging to out/libuv-test/<preset>/<variant>/)
 libuv-test variant="stock" *flags:
     {{ dev }} libuv-test {{ variant }} {{ flags }}
 
@@ -90,9 +93,11 @@ lock-deps preset=preset:
 configure preset=preset:
     {{ dev }} configure {{ preset }}
 
-# Build the daemon and its unit tests
+# Build the daemon and its unit tests; a successful build records the commit
+# it was built from, and whether daemon/ or tools/dev.py differed from it, in
+# daemon/build/<preset>/.taz-source
 build preset=preset: (configure preset)
-    {{ dev }} cmake --build daemon/build/{{ preset }}
+    {{ dev }} build {{ preset }}
 
 # Remove daemon build directories
 clean:
@@ -127,10 +132,22 @@ verify-release-bundle preset=release:
 smoke-prebuilt preset:
     {{ dev }} smoke-prebuilt {{ preset }}
 
+# Windows: run every suite against a mingw preset's tree cross-built on Linux (the
+# VM after `just win --with-build`, and CI's windows runner); no build dependency.
+# Every stage runs under a time limit, then it fails if any stage did.
+# Flags: --libuv stock,legacy,forced (default legacy), --timeout S (the SYSTEM lane)
+test-prebuilt preset *flags:
+    {{ dev }} test-prebuilt {{ preset }} {{ flags }}
+
 # Run C unit tests (GoogleTest via ctest). Goes through dev.py so MSVC ASan
 # builds find the sanitizer runtime DLL in the MSVC bin directory.
-test-c preset=preset: (build preset)
+test-c preset=preset: (_test-c-guard preset) (build preset)
     {{ dev }} ctest --test-dir daemon/build/{{ preset }} --output-on-failure
+
+# Refuses a cross-build's tests before `test-c` builds it
+[private]
+_test-c-guard preset:
+    {{ dev }} test-c-guard {{ preset }}
 
 # Run Python unit + integration tests (extra args go to pytest)
 test-py *args:

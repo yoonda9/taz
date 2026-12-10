@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path, PureWindowsPath
 from types import ModuleType
@@ -864,7 +865,220 @@ def test_configure_first_time_is_not_fresh_and_stamps(
     assert "--fresh" not in runs[0]
     assert runs[0][-2:] == ["--preset", "mingw-i686-release"]
     assert (build / _STAMP).read_text().strip() == _digest(build)
+    # Nothing is built yet, so nothing vouches for the tree's binaries.
+    assert not (build / dev.BUILD_SOURCE_FILE).exists()
+
+
+def test_configure_drops_the_last_builds_commit_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, _runs = _configure_tree(tmp_path, monkeypatch, "set(A 1)\n")
+    (build / dev.BUILD_SOURCE_FILE).write_text("old clean\n")
+    dev.cmd_configure("mingw-i686-release")
+    assert not (build / dev.BUILD_SOURCE_FILE).exists()
+
+
+def _build_tree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fails: bool = False,
+    sources: Sequence[str] = ("abc clean",),
+) -> tuple[Path, list[str]]:
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    build = tmp_path / "daemon" / "build" / "mingw-i686-release"
+    build.mkdir(parents=True)
+    (build / dev.BUILD_SOURCE_FILE).write_text("old clean\n")
+    events: list[str] = []
+    monkeypatch.setattr(dev, "tool", lambda name: name)
+    monkeypatch.setattr(dev, "ensure_msvc_env", lambda: True)
+
+    reads = iter(sources)
+    last = sources[-1]
+
+    def source(paths: Sequence[str] = dev.BUILD_SOURCE_PATHS) -> str:
+        events.append("source")
+        return next(reads, last)
+
+    def fake_run(cmd: Sequence[Any], **_k: Any) -> int:
+        events.append(" ".join(str(c) for c in cmd))
+        # The old stamp is gone while the build runs.
+        assert not (build / dev.BUILD_SOURCE_FILE).exists()
+        if fails:
+            sys.exit(2)
+        return 0
+
+    monkeypatch.setattr(dev, "build_source", source)
+    monkeypatch.setattr(dev, "run", fake_run)
+    return build, events
+
+
+def test_build_records_the_source_it_read_before_building(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, events = _build_tree(tmp_path, monkeypatch)
+    dev.main(["build", "mingw-i686-release"])
+    assert events == ["source", f"cmake --build {build}", "source"]
     assert (build / dev.BUILD_SOURCE_FILE).read_text() == "abc clean\n"
+
+
+@pytest.mark.parametrize(
+    "after",
+    [
+        "abc dirty",  # a file saved during the build: compiled in or not
+        "def clean",  # a commit made during the build
+        "def dirty",
+    ],
+)
+def test_a_build_the_sources_changed_under_is_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: str
+) -> None:
+    build, _events = _build_tree(tmp_path, monkeypatch, sources=("abc clean", after))
+    dev.cmd_build("mingw-i686-release")
+    assert (build / dev.BUILD_SOURCE_FILE).read_text() == "abc dirty\n"
+
+
+def test_source_after_build_keeps_an_unknown_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "build_source", lambda: "abc clean")
+    assert dev.source_after_build("unknown") == "unknown"
+    assert dev.source_after_build("abc clean") == "abc clean"
+
+
+def test_a_failed_build_leaves_no_commit_stamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, _events = _build_tree(tmp_path, monkeypatch, fails=True)
+    with pytest.raises(SystemExit):
+        dev.cmd_build("mingw-i686-release")
+    assert not (build / dev.BUILD_SOURCE_FILE).exists()
+
+
+def test_run_bounded_passes_on_the_commands_status() -> None:
+    dev.run_bounded([sys.executable, "-c", "pass"], timeout=60)
+    with pytest.raises(SystemExit) as exc:
+        dev.run_bounded([sys.executable, "-c", "raise SystemExit(3)"], timeout=60)
+    assert exc.value.code == 3
+
+
+def test_run_bounded_kills_the_whole_tree_past_its_limit(tmp_path: Path) -> None:
+    pid_file = tmp_path / "grandchild.pid"
+    script = (
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open({str(pid_file)!r}, 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    start = time.monotonic()
+    with pytest.raises(SystemExit, match="still ran after 3s; killed it"):
+        dev.run_bounded([sys.executable, "-c", script], timeout=3)
+    assert time.monotonic() - start < 30
+    grandchild = int(pid_file.read_text())
+    gone = not dev.psutil.pid_exists(grandchild)
+    assert gone or dev.psutil.Process(grandchild).status() == dev.psutil.STATUS_ZOMBIE
+
+
+def test_run_bounded_kills_what_the_run_left_under_strays(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killed: list[Path] = []
+    monkeypatch.setattr(dev, "kill_running_under", killed.append)
+    with pytest.raises(SystemExit, match="still ran after 1s"):
+        dev.run_bounded(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            timeout=1,
+            strays=tmp_path,
+        )
+    assert killed == [tmp_path]
+
+
+def test_run_bounded_kills_the_run_on_an_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[int] = []
+    real_kill_tree = dev.kill_tree
+
+    def kill_tree(pid: int) -> None:
+        killed.append(pid)
+        real_kill_tree(pid)
+
+    real_wait = subprocess.Popen.wait
+    waits: list[float | None] = []
+
+    def interrupted(self: subprocess.Popen[bytes], timeout: float | None = None) -> int:
+        waits.append(timeout)
+        if len(waits) == 1:
+            raise KeyboardInterrupt
+        return real_wait(self, timeout)  # the wait after the kill
+
+    monkeypatch.setattr(dev, "kill_tree", kill_tree)
+    monkeypatch.setattr(subprocess.Popen, "wait", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        dev.run_bounded(
+            [sys.executable, "-c", "import time; time.sleep(60)"], timeout=60
+        )
+    (pid,) = killed
+    gone = not dev.psutil.pid_exists(pid)
+    assert gone or dev.psutil.Process(pid).status() == dev.psutil.STATUS_ZOMBIE
+
+
+def test_kill_tree_kills_the_rest_when_one_cannot_be_killed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    killed: list[str] = []
+
+    class Proc:
+        def __init__(self, name: str, denied: bool = False) -> None:
+            self.name, self.denied = name, denied
+
+        def children(self, recursive: bool) -> list[Proc]:
+            return [Proc("child", denied=True), Proc("grandchild")]
+
+        def kill(self) -> None:
+            if self.denied:
+                raise dev.psutil.AccessDenied(1)
+            killed.append(self.name)
+
+    monkeypatch.setattr(dev.psutil, "Process", lambda _pid: Proc("parent"))
+    monkeypatch.setattr(dev.psutil, "wait_procs", lambda *_a, **_k: ([], []))
+    dev.kill_tree(1)
+    # The parent first, so that it starts no more.
+    assert killed == ["parent", "grandchild"]
+
+
+def test_kill_running_under_kills_only_what_runs_from_there(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tree = tmp_path / "tree"
+    killed: list[int] = []
+
+    class Proc:
+        def __init__(self, pid: int, exe: str | None) -> None:
+            self.pid, self.info = pid, {"exe": exe}
+
+        def kill(self) -> None:
+            if self.pid == 13:
+                raise dev.psutil.NoSuchProcess(13)  # exited meanwhile
+            killed.append(self.pid)
+
+    procs = [
+        Proc(11, str(tree / "tazd.exe")),
+        Proc(12, str(tree / "tests" / "taz_test_sleeper.exe")),
+        Proc(13, str(tree / "tests" / "taz_tests.exe")),
+        Proc(14, str(tmp_path / "tree-other" / "tazd.exe")),  # a sibling, not under
+        Proc(15, None),  # exe unreadable (access denied)
+        Proc(os.getpid(), str(tree / "python.exe")),
+    ]
+    monkeypatch.setattr(dev.psutil, "process_iter", lambda _attrs: iter(procs))
+    monkeypatch.setattr(dev.psutil, "wait_procs", lambda *_a, **_k: ([], []))
+    assert dev.kill_running_under(tree) == [11, 12, 13]
+    assert killed == [11, 12]
+
+
+def test_justfile_build_goes_through_dev_build() -> None:
+    planned = _just_dry_run("build", "linux-debug").splitlines()
+    assert planned[-1].endswith("dev.py build linux-debug")
 
 
 def test_configure_reuses_the_cache_while_the_toolchain_is_unchanged(
@@ -957,9 +1171,21 @@ def test_build_source_names_head_and_whether_daemon_is_clean(
     head = _git(tmp_path, "rev-parse", "HEAD")
     assert dev.build_source() == f"{head} clean"
 
-    (tmp_path / "README").write_text("y\n")  # outside daemon/: still clean
+    (tmp_path / "README").write_text("y\n")  # outside the stamp's paths
     assert dev.build_source() == f"{head} clean"
+    assert dev.build_source(("daemon", "README")) == f"{head} dirty"
     (tmp_path / "daemon" / "main.c").write_text("int main(void) { return 1; }\n")
+    assert dev.build_source() == f"{head} dirty"
+    _git(tmp_path, "commit", "-q", "-am", "y")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    assert dev.build_source() == f"{head} clean"
+    # The toolchain pin and the runners' flags live in tools/dev.py.
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "dev.py").write_text("x = 1\n")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "z")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    (tmp_path / "tools" / "dev.py").write_text("x = 2\n")
     assert dev.build_source() == f"{head} dirty"
 
 
@@ -3064,7 +3290,8 @@ def test_libuv_test_tolerates_an_accepted_failure(
     capsys: pytest.CaptureFixture[str],
     variant: str,
 ) -> None:
-    accepted = {(dev.platform.system(), variant): frozenset({"tcp_open", "gone"})}
+    key = (dev.platform.system(), "native", variant)
+    accepted = {key: frozenset({"tcp_open", "gone"})}
     monkeypatch.setattr(dev, "LIBUV_TEST_ACCEPTED", accepted)
     libuv_test_run.outcomes = {"tcp_open": ["fail", "fail"]}
     _libuv_test()
@@ -3076,7 +3303,7 @@ def test_libuv_test_reports_an_accepted_test_that_passed(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    accepted = {(dev.platform.system(), "stock"): frozenset({"tcp_open"})}
+    accepted = {(dev.platform.system(), "native", "stock"): frozenset({"tcp_open"})}
     monkeypatch.setattr(dev, "LIBUV_TEST_ACCEPTED", accepted)
     _libuv_test()
     assert "accepted but passed: tcp_open" in capsys.readouterr().out
@@ -3908,7 +4135,7 @@ def test_ctest_refuses_a_mingw_preset_on_linux(
     ):
         with pytest.raises(SystemExit, match="Windows cross-build") as exc:
             dev.cmd_passthrough("ctest", args)
-        assert "smoke-prebuilt" in str(exc.value)
+        assert "test-prebuilt" in str(exc.value)
     assert ran == []
 
 
@@ -4471,3 +4698,766 @@ def test_cmd_check_formats_exits_nonzero_listing_every_problem(
 def test_just_lint_runs_the_format_lint() -> None:
     planned = _just_dry_run("lint")
     assert "dev.py check-formats" in planned
+
+
+# libuv-test --preset: the mingw runners, cross-built on Linux, run on Windows.
+
+
+@pytest.fixture
+def mingw_cross(
+    libuv_test_run: LibuvTestRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> LibuvTestRun:
+    """A Linux x86_64 host whose two mingw presets have been built."""
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: None)
+    monkeypatch.setattr(dev, "ensure_msvc_env", lambda: pytest.fail("MSVC env"))
+    monkeypatch.setattr(dev, "build_source", lambda: f"{_HEAD} clean")
+    for arch in dev.MINGW_ARCHES:
+        conan = tmp_path / "daemon" / "build" / f"mingw-{arch}-release" / "conan"
+        conan.mkdir(parents=True)
+        (conan / "conan_toolchain.cmake").write_text("# toolchain\n")
+        (conan.parent / dev.BUILD_SOURCE_FILE).write_text(f"{_HEAD} clean\n")
+    return libuv_test_run
+
+
+@pytest.mark.parametrize("preset", ["mingw-i686-release", "mingw-x86_64-release"])
+@pytest.mark.parametrize(
+    ("variant", "defines"),
+    [
+        ("stock", None),
+        ("legacy", "-DTAZ_LEGACY_FALLBACKS=1 -DPSAPI_VERSION=1"),
+        (
+            "forced",
+            "-DTAZ_LEGACY_FALLBACKS=1 -DPSAPI_VERSION=1 -DTAZ_FORCE_LEGACY=1",
+        ),
+    ],
+)
+def test_libuv_test_mingw_configure_uses_the_preset_toolchain_and_defines(
+    mingw_cross: LibuvTestRun,
+    tmp_path: Path,
+    preset: str,
+    variant: str,
+    defines: str | None,
+) -> None:
+    _libuv_test(variant, preset=preset, build_only=True)
+    build_dir = tmp_path / "daemon" / "build" / preset
+    toolchain = build_dir / "conan" / "conan_toolchain.cmake"
+    configure = _configure_command(mingw_cross)
+    assert f"-DCMAKE_TOOLCHAIN_FILE={toolchain}" in configure
+    assert "-DCMAKE_BUILD_TYPE=Release" in configure
+    # Release without -DNDEBUG: libuv's own asserts stay on.
+    (release,) = [w for w in configure if w.startswith("-DCMAKE_C_FLAGS_RELEASE=")]
+    assert release == "-DCMAKE_C_FLAGS_RELEASE=-O3"
+    assert "-DBUILD_TESTING=ON" in configure
+    assert "-DLIBUV_BUILD_TESTS=ON" in configure
+    flags = [w for w in configure if w.startswith("-DCMAKE_C_FLAGS_INIT=")]
+    # clang rejects an upstream test source that MSVC only warns about
+    expected = "-Wno-error=incompatible-pointer-types"
+    if defines is not None:
+        expected += f" {defines}"
+    assert flags == [f"-DCMAKE_C_FLAGS_INIT={expected}"]
+    assert (build_dir / "libuv-test" / variant / "src" / "README.md").is_file()
+    assert (build_dir / "libuv-test" / variant / "configure.log").is_file()
+
+
+def test_libuv_test_mingw_stamps_the_runner_after_its_build(
+    mingw_cross: LibuvTestRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _libuv_test("legacy", preset="mingw-i686-release", build_only=True)
+    build = tmp_path / "daemon/build/mingw-i686-release/libuv-test/legacy/build"
+    assert (build / ".taz-source").read_text() == f"{_HEAD} clean\n"
+
+
+def test_libuv_test_mingw_stamps_a_runner_the_sources_changed_under_dirty(
+    mingw_cross: LibuvTestRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads = iter([f"{_HEAD} clean", f"{_HEAD} clean", f"{_HEAD} dirty"])
+    monkeypatch.setattr(dev, "build_source", lambda: next(reads))
+    _libuv_test("legacy", preset="mingw-i686-release", build_only=True)
+    build = tmp_path / "daemon/build/mingw-i686-release/libuv-test/legacy/build"
+    assert (build / ".taz-source").read_text() == f"{_HEAD} dirty\n"
+
+
+@pytest.mark.parametrize("tree", [None, "0000000 clean", "{head} dirty"])
+def test_libuv_test_mingw_needs_a_build_of_the_current_sources(
+    mingw_cross: LibuvTestRun, tmp_path: Path, tree: str | None
+) -> None:
+    # The runner is compiled with the tree's toolchain file, which only
+    # `just build` of these sources brings up to date.
+    stamp = tmp_path / "daemon/build/mingw-i686-release" / dev.BUILD_SOURCE_FILE
+    if tree is None:
+        stamp.unlink()
+    else:
+        stamp.write_text(tree.format(head=_HEAD) + "\n")
+    with pytest.raises(SystemExit, match="is not a build of the current sources"):
+        _libuv_test("legacy", preset="mingw-i686-release", build_only=True)
+    assert mingw_cross.commands == []
+
+
+def test_libuv_test_mingw_leaves_no_stamp_after_a_failed_build(
+    mingw_cross: LibuvTestRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(variant_dir: Path, phase: str, *_a: Any) -> None:
+        if phase == "build":
+            sys.exit(f"error: libuv-test: {phase} failed")
+
+    monkeypatch.setattr(dev, "_libuv_test_phase", fail)
+    build = tmp_path / "daemon/build/mingw-i686-release/libuv-test/legacy/build"
+    # A runner an earlier build left, stamped HEAD clean.
+    build.mkdir(parents=True)
+    (build / "uv_run_tests_a.exe").write_bytes(b"MZ")
+    (build / ".taz-source").write_text(f"{_HEAD} clean\n")
+    with pytest.raises(SystemExit):
+        _libuv_test("legacy", preset="mingw-i686-release", build_only=True)
+    assert not (build / ".taz-source").exists()
+    assert not (build / "uv_run_tests_a.exe").exists()
+
+
+def test_libuv_test_mingw_on_linux_builds_the_runner_and_runs_nothing(
+    mingw_cross: LibuvTestRun, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _libuv_test("legacy", preset="mingw-i686-release", jobs=3)
+    build = next(c for c in mingw_cross.commands if "--build" in c)
+    assert build[1:] == [
+        "--build",
+        "build",
+        "--target",
+        "uv_run_tests_a",
+        "--parallel",
+        "3",
+    ]
+    assert len(mingw_cross.commands) == 2  # configure and build
+    assert "test-prebuilt mingw-i686-release" in capsys.readouterr().out
+
+
+def test_libuv_test_mingw_needs_the_preset_built_first(
+    mingw_cross: LibuvTestRun, tmp_path: Path
+) -> None:
+    conan = tmp_path / "daemon" / "build" / "mingw-i686-release" / "conan"
+    (conan / "conan_toolchain.cmake").unlink()
+    with pytest.raises(SystemExit, match="just build mingw-i686-release"):
+        _libuv_test(preset="mingw-i686-release")
+    assert mingw_cross.commands == []
+
+
+def test_libuv_test_mingw_refuses_a_baseline_on_linux(
+    mingw_cross: LibuvTestRun, tmp_path: Path
+) -> None:
+    baseline = tmp_path / "results.json"
+    baseline.write_text("{}")
+    with pytest.raises(SystemExit, match="test-prebuilt mingw-i686-release"):
+        _libuv_test(preset="mingw-i686-release", baseline=baseline)
+    assert mingw_cross.commands == []
+
+
+def test_libuv_test_mingw_refuses_a_host_without_the_toolchain(
+    mingw_cross: LibuvTestRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dev, "mingw_host_error", lambda: "error: wrong host")
+    with pytest.raises(SystemExit, match="wrong host"):
+        _libuv_test(preset="mingw-i686-release")
+    assert mingw_cross.commands == []
+
+
+def test_libuv_test_preset_must_be_a_mingw_one(mingw_cross: LibuvTestRun) -> None:
+    with pytest.raises(SystemExit, match="mingw-i686-release"):
+        _libuv_test(preset="windows-debug")
+    assert mingw_cross.commands == []
+
+
+@pytest.fixture
+def mingw_prebuilt(
+    libuv_test_run: LibuvTestRun, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Callable[[str, str], Path]:
+    """A Windows host; the returned function puts a copied runner in place."""
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    monkeypatch.setattr(dev, "ensure_msvc_env", lambda: pytest.fail("MSVC env"))
+    monkeypatch.setattr(dev, "git_head", lambda: _HEAD)
+
+    def copy(preset: str, variant: str) -> Path:
+        build = tmp_path / "daemon" / "build" / preset / "libuv-test" / variant
+        runner = build / "build" / "uv_run_tests_a.exe"
+        runner.parent.mkdir(parents=True, exist_ok=True)
+        runner.write_bytes(b"MZ")
+        (runner.parent / dev.BUILD_SOURCE_FILE).write_text(f"{_HEAD} clean\n")
+        return runner
+
+    return copy
+
+
+@pytest.mark.parametrize(
+    ("stamp", "why"),
+    [
+        (None, "does not record the commit"),
+        ("0000000 clean", "was built at 0000000, HEAD is"),
+        ("{head} dirty", "built with uncommitted changes"),
+    ],
+)
+def test_libuv_test_prebuilt_refuses_a_runner_that_is_not_heads(
+    libuv_test_run: LibuvTestRun,
+    mingw_prebuilt: Callable[[str, str], Path],
+    stamp: str | None,
+    why: str,
+) -> None:
+    # One an earlier copy left on this host would be judged against HEAD's series.
+    runner = mingw_prebuilt("mingw-i686-release", "forced")
+    if stamp is None:
+        (runner.parent / dev.BUILD_SOURCE_FILE).unlink()
+    else:
+        (runner.parent / dev.BUILD_SOURCE_FILE).write_text(
+            stamp.format(head=_HEAD) + "\n"
+        )
+    with pytest.raises(SystemExit, match=why):
+        _libuv_test("forced", preset="mingw-i686-release")
+    assert libuv_test_run.commands == []
+
+
+def test_libuv_test_prebuilt_runs_the_copied_runner_without_building(
+    libuv_test_run: LibuvTestRun,
+    mingw_prebuilt: Callable[[str, str], Path],
+    tmp_path: Path,
+) -> None:
+    runner = mingw_prebuilt("mingw-i686-release", "legacy")
+    _libuv_test("legacy", preset="mingw-i686-release")
+    variant_dir = tmp_path / "out" / "libuv-test" / "mingw-i686-release" / "legacy"
+    assert libuv_test_run.commands == [
+        [str(runner), "--list"],
+        [str(runner), "loop_alive"],
+        [str(runner), "tcp_open"],
+    ]
+    assert set(libuv_test_run.cwds) == {variant_dir / "src"}
+    assert (variant_dir / "src" / "README.md").is_file()
+    results = json.loads((variant_dir / "results.json").read_text())
+    assert results == {"loop_alive": "pass", "tcp_open": "pass"}
+    assert runner.read_bytes() == b"MZ"
+
+
+def test_libuv_test_prebuilt_judges_against_the_baseline(
+    libuv_test_run: LibuvTestRun,
+    mingw_prebuilt: Callable[[str, str], Path],
+    tmp_path: Path,
+) -> None:
+    mingw_prebuilt("mingw-i686-release", "legacy")
+    baseline = tmp_path / "stock.json"
+    baseline.write_text(json.dumps({"loop_alive": "pass", "tcp_open": "pass"}))
+    libuv_test_run.outcomes = {"tcp_open": ["skip"]}
+    with pytest.raises(SystemExit, match="failing tests: tcp_open"):
+        _libuv_test("legacy", preset="mingw-i686-release", baseline=baseline)
+
+
+def test_libuv_test_prebuilt_needs_the_copied_runner(
+    libuv_test_run: LibuvTestRun, mingw_prebuilt: Callable[[str, str], Path]
+) -> None:
+    mingw_prebuilt("mingw-i686-release", "stock")
+    with pytest.raises(SystemExit, match="just win --with-build mingw-i686-release"):
+        _libuv_test("legacy", preset="mingw-i686-release")
+    assert libuv_test_run.commands == []
+
+
+def test_libuv_test_prebuilt_cannot_build(
+    libuv_test_run: LibuvTestRun, mingw_prebuilt: Callable[[str, str], Path]
+) -> None:
+    mingw_prebuilt("mingw-i686-release", "stock")
+    with pytest.raises(SystemExit, match="cross-built on Linux"):
+        _libuv_test(preset="mingw-i686-release", build_only=True)
+    assert libuv_test_run.commands == []
+
+
+@pytest.mark.parametrize(
+    ("listed", "run_preset", "tolerated"),
+    [
+        ("mingw-i686", "mingw-i686-release", True),
+        ("mingw-i686", "mingw-x86_64-release", False),
+        ("mingw-i686", None, False),
+        ("native", "mingw-i686-release", False),
+    ],
+)
+@pytest.mark.parametrize("variant_key", ["stock", "*"])
+def test_libuv_test_accepted_keys_cannot_hide_another_toolchains_failure(
+    libuv_test_run: LibuvTestRun,
+    mingw_prebuilt: Callable[[str, str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+    listed: str,
+    run_preset: str | None,
+    tolerated: bool,
+    variant_key: str,
+) -> None:
+    key = (dev.platform.system(), listed, variant_key)
+    monkeypatch.setattr(dev, "LIBUV_TEST_ACCEPTED", {key: frozenset({"tcp_open"})})
+    if run_preset is None:
+        monkeypatch.setattr(dev, "ensure_msvc_env", lambda: None)
+    else:
+        mingw_prebuilt(run_preset, "stock")
+    libuv_test_run.outcomes = {"tcp_open": ["fail", "fail"]}
+    if tolerated:
+        _libuv_test(preset=run_preset)
+    else:
+        with pytest.raises(SystemExit, match="failing tests: tcp_open"):
+            _libuv_test(preset=run_preset)
+
+
+@pytest.mark.parametrize(
+    ("extra", "preset"),
+    [([], None), (["--preset", "mingw-i686-release"], "mingw-i686-release")],
+)
+def test_libuv_test_command_line_passes_the_preset(
+    monkeypatch: pytest.MonkeyPatch, extra: list[str], preset: str | None
+) -> None:
+    seen: list[tuple[str, str | None]] = []
+    monkeypatch.setattr(
+        dev,
+        "cmd_libuv_test",
+        lambda variant, **kwargs: seen.append((variant, kwargs["preset"])),
+    )
+    dev.main(["libuv-test", "legacy", *extra])
+    assert seen == [("legacy", preset)]
+
+
+# --- the cross-built tree (win --with-build, test-prebuilt) -------------------
+
+_PREBUILT = "mingw-i686-release"
+_HEAD = "06c7be2" + "0" * 33
+_TEST_SET = (
+    "tazd.exe",
+    ".taz-source",
+    "tests/taz_tests.exe",
+    "tests/taz_test_sleeper.exe",
+    "tests/taz_test_grandchild.exe",
+    "tests/taz_test_treeparent.exe",
+    "tests/taz_test_exiter.exe",
+    "tests/taz_test_format.exe",
+    "libuv-test/stock/build/uv_run_tests_a.exe",
+    "libuv-test/stock/build/uv_run_tests_a_no_ext",
+    "libuv-test/stock/build/.taz-source",
+    "libuv-test/legacy/build/uv_run_tests_a.exe",
+    "libuv-test/legacy/build/uv_run_tests_a_no_ext",
+    "libuv-test/legacy/build/.taz-source",
+    "libuv-test/forced/build/uv_run_tests_a.exe",
+    "libuv-test/forced/build/uv_run_tests_a_no_ext",
+    "libuv-test/forced/build/.taz-source",
+)
+_STAMPS = [n for n in _TEST_SET if n.endswith(".taz-source")]
+
+
+@pytest.fixture
+def prebuilt_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """HEAD's clean cross-built tree with the whole test set, under tmp_path."""
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "git_head", lambda: _HEAD)
+    tree = tmp_path / "daemon" / "build" / _PREBUILT
+    for name in _TEST_SET:
+        (tree / name).parent.mkdir(parents=True, exist_ok=True)
+        (tree / name).write_bytes(b"MZ")
+    for stamp in _STAMPS:
+        (tree / stamp).write_text(f"{_HEAD} clean\n")
+    return tree
+
+
+def test_the_build_tree_files_are_the_whole_test_set() -> None:
+    assert sorted(dev.build_tree_files()) == sorted(_TEST_SET)
+
+
+@pytest.mark.parametrize("name", [n for n in _TEST_SET if n not in _STAMPS])
+def test_build_tree_problem_names_a_missing_file(
+    prebuilt_tree: Path, name: str
+) -> None:
+    (prebuilt_tree / name).unlink()
+    assert dev.missing_build_files(_PREBUILT) == [name]
+    why = dev.build_tree_problem(_PREBUILT)
+    assert f"{name} missing from daemon/build/{_PREBUILT}" in why
+    # The hint names what builds that file: `just build` makes no libuv runner.
+    if name.startswith("libuv-test/"):
+        variant = name.split("/")[1]
+        assert f"`just libuv-test {variant} --preset {_PREBUILT}`" in why
+    else:
+        assert f"`just build {_PREBUILT}`" in why
+
+
+def test_build_tree_problem_needs_only_the_asked_libuv_runners(
+    prebuilt_tree: Path,
+) -> None:
+    for variant in ("stock", "forced"):
+        (prebuilt_tree / f"libuv-test/{variant}/build/uv_run_tests_a.exe").unlink()
+    assert dev.build_tree_problem(_PREBUILT, ["legacy"]) is None
+    assert "libuv-test/stock" in dev.build_tree_problem(_PREBUILT)
+
+
+@pytest.mark.parametrize(
+    ("stamp", "message"),
+    [
+        (None, "does not record the commit"),
+        (f"{_HEAD} dirty", "built with uncommitted changes under daemon/"),
+        ("deadbeef clean", "was built at deadbeef, HEAD is"),
+    ],
+)
+@pytest.mark.parametrize("which", _STAMPS)
+def test_build_tree_problem_refuses_another_build(
+    prebuilt_tree: Path, stamp: str | None, message: str, which: str
+) -> None:
+    if stamp is None:
+        (prebuilt_tree / which).unlink()
+    else:
+        (prebuilt_tree / which).write_text(stamp + "\n")
+    why = dev.build_tree_problem(_PREBUILT)
+    assert message in why
+    if which == ".taz-source":
+        assert why.startswith(f"daemon/build/{_PREBUILT} ")
+        assert why.endswith(f"`just build {_PREBUILT}`")
+    else:
+        # A runner is not rebuilt by `just build`: its own stamp names what is.
+        variant = which.split("/")[1]
+        assert why.startswith(f"the libuv {variant} runner in daemon/build/")
+        assert why.endswith(f"`just libuv-test {variant} --preset {_PREBUILT}`")
+
+
+def test_build_tree_problem_ignores_the_stamps_of_runners_not_asked_for(
+    prebuilt_tree: Path,
+) -> None:
+    (prebuilt_tree / "libuv-test/stock/build/.taz-source").write_text("x clean\n")
+    assert dev.build_tree_problem(_PREBUILT, ["legacy"]) is None
+    assert dev.build_tree_problem(_PREBUILT, []) is None
+
+
+@pytest.mark.parametrize(
+    ("args", "variants"),
+    [
+        ([], ()),
+        (["smoke-prebuilt", _PREBUILT], ()),
+        (["test-prebuilt", _PREBUILT], ("legacy",)),
+        (["test-prebuilt", _PREBUILT, "--libuv", "stock,forced"], ("stock", "forced")),
+        (
+            [
+                "test-prebuilt",
+                _PREBUILT,
+                "--libuv",
+                "stock",
+                "legacy",
+                "--timeout",
+                "9",
+            ],
+            ("stock", "legacy"),
+        ),
+        (["test-prebuilt", _PREBUILT, "--libuv=forced"], ("forced",)),
+        # libuv-test runs a copied runner only with --preset.
+        (["libuv-test", "forced", "--preset", _PREBUILT], ("forced",)),
+        (["libuv-test", "--preset", _PREBUILT, "stock"], ("stock",)),
+        (["libuv-test", "--jobs", "4", "legacy", f"--preset={_PREBUILT}"], ("legacy",)),
+        (["libuv-test", "forced"], ()),
+        (["libuv-test", "nope", "--preset", _PREBUILT], ()),
+        (["libuv-test", "--preset"], ()),
+        (["test-c", _PREBUILT], ()),
+    ],
+)
+def test_with_build_libuv_takes_the_runners_the_recipe_runs(
+    args: list[str], variants: tuple[str, ...]
+) -> None:
+    assert dev.with_build_libuv(args) == variants
+
+
+def test_with_build_libuv_refuses_an_unknown_variant() -> None:
+    with pytest.raises(SystemExit, match="--libuv takes"):
+        dev.with_build_libuv(["test-prebuilt", _PREBUILT, "--libuv", "nope"])
+
+
+# --- test-prebuilt ------------------------------------------------------------
+
+
+class _Stages:
+    """Stands in for every stage of test-prebuilt and records the calls."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.calls: list[tuple[Any, ...]] = []
+        # stage name -> what that stage raises
+        self.raises: dict[str, BaseException] = {}
+        # stage name -> the time limit it ran under
+        self.timeouts: dict[str, float] = {}
+        # stage name -> where a timed-out run's leftovers are looked for
+        self.strays: dict[str, Path | None] = {}
+        monkeypatch.setattr(dev, "IS_WINDOWS", True)
+        monkeypatch.setattr(dev, "run", self.run)
+        monkeypatch.setattr(dev, "run_bounded", self.run_bounded)
+        monkeypatch.setattr(dev, "cmd_test_py_system", self.system)
+        monkeypatch.setattr(dev, "cmd_libuv_test", self.libuv)
+
+    def _record(self, stage: str, *call: Any) -> None:
+        self.calls.append((stage, *call))
+        if stage in self.raises:
+            raise self.raises[stage]
+
+    def run(self, cmd: Sequence[str | Path], *, cwd: Path | None = None) -> int:
+        pytest.fail(f"a stage ran without a time limit: {cmd}")
+
+    def run_bounded(
+        self,
+        cmd: Sequence[str | Path],
+        *,
+        timeout: float,
+        cwd: Path | None = None,
+        strays: Path | None = None,
+    ) -> None:
+        words = [str(c) for c in cmd]
+        stage = "test-py" if "pytest" in words else Path(words[0]).stem
+        self.timeouts[stage] = timeout
+        self.strays[stage] = strays
+        self._record(stage, words, cwd)
+
+    def system(self, daemon: Path, timeout: int, pytest_args: list[str]) -> None:
+        self._record("test-py-system", daemon, timeout, pytest_args)
+        raise SystemExit(0)  # the real one always exits, also on success
+
+    def libuv(self, variant: str, **kwargs: Any) -> None:
+        self._record(f"libuv {variant}", kwargs)
+
+    @property
+    def order(self) -> list[str]:
+        return [str(c[0]) for c in self.calls]
+
+
+_ALL_STAGES = [
+    "taz_tests",
+    "taz_test_format",
+    "test-py",
+    "test-py-system",
+    "libuv stock",
+    "libuv legacy",
+    "libuv forced",
+]
+
+
+def test_test_prebuilt_runs_every_suite_against_the_trees_binaries(
+    prebuilt_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stages = _Stages(monkeypatch)
+    dev.cmd_test_prebuilt(_PREBUILT, libuv=["stock", "legacy", "forced"], timeout=420)
+
+    assert stages.order == _ALL_STAGES
+    tests = prebuilt_tree / "tests"
+    daemon = prebuilt_tree / "tazd.exe"
+    # The C tests run from their own directory, as ctest runs them.
+    assert stages.calls[0][1:] == ([str(tests / "taz_tests.exe")], tests)
+    assert stages.calls[1][1:] == ([str(tests / "taz_test_format.exe")], tests)
+    assert stages.calls[2][1] == [
+        sys.executable,
+        "-m",
+        "pytest",
+        f"--daemon={daemon}",
+    ]
+    assert stages.calls[3][1:] == (daemon, 420, [])
+    limits = dev.PREBUILT_STAGE_TIMEOUTS
+    assert stages.timeouts == {
+        "taz_tests": limits["taz_tests"],
+        "taz_test_format": limits["format"],
+        "test-py": limits["test-py"],
+    }
+    # A timed-out stage's orphans (tazd, the test helpers) run from the tree.
+    assert stages.strays == dict.fromkeys(stages.timeouts, prebuilt_tree)
+    baseline = dev.LIBUV_TEST_TREE / _PREBUILT / "stock" / "results.json"
+    assert [c[1] for c in stages.calls[4:]] == [
+        {"build_only": False, "baseline": b, "jobs": None, "preset": _PREBUILT}
+        for b in (None, baseline, baseline)
+    ]
+    out = capsys.readouterr().out
+    for name in ("taz_tests", "format", "test-py", "test-py-system", "libuv forced"):
+        assert re.search(
+            rf"^test-prebuilt {_PREBUILT}: {name} pass \(\d+s\)$", out, re.M
+        )
+    assert f"test-prebuilt {_PREBUILT}: all 7 stages passed" in out
+
+
+@pytest.mark.parametrize("variants", [["legacy"], ["legacy", "stock"]])
+def test_test_prebuilt_judges_against_stock_only_when_stock_ran_before(
+    prebuilt_tree: Path, monkeypatch: pytest.MonkeyPatch, variants: list[str]
+) -> None:
+    stages = _Stages(monkeypatch)
+    dev.cmd_test_prebuilt(_PREBUILT, libuv=variants, timeout=900)
+    assert [c[1]["baseline"] for c in stages.calls[4:]] == [None] * len(variants)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [SystemExit(1), SystemExit("error: failing tests: x"), OSError("cannot start")],
+)
+@pytest.mark.parametrize(
+    ("stage", "label"),
+    [
+        ("taz_tests", "taz_tests"),
+        ("test-py-system", "test-py-system"),
+        ("libuv stock", "libuv stock"),
+    ],
+)
+def test_test_prebuilt_runs_the_rest_after_a_failure_and_then_fails(
+    prebuilt_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    stage: str,
+    label: str,
+    error: BaseException,
+) -> None:
+    stages = _Stages(monkeypatch)
+    if stage == "test-py-system":
+
+        def system(*_a: Any) -> None:
+            stages.calls.append((stage,))
+            raise error
+
+        monkeypatch.setattr(dev, "cmd_test_py_system", system)
+    else:
+        stages.raises[stage] = error
+    with pytest.raises(SystemExit) as exc:
+        dev.cmd_test_prebuilt(
+            _PREBUILT, libuv=["stock", "legacy", "forced"], timeout=900
+        )
+    assert str(exc.value) == (
+        f"error: test-prebuilt {_PREBUILT}: 1 of 7 stages failed: {label}"
+    )
+    assert stages.order == _ALL_STAGES
+    captured = capsys.readouterr()
+    assert f"test-prebuilt {_PREBUILT}: {label} FAIL (" in captured.out
+    if isinstance(error.args[0], str):
+        assert error.args[0] in captured.err  # the reason is not swallowed
+
+
+def test_test_prebuilt_does_not_swallow_an_interrupt(
+    prebuilt_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stages = _Stages(monkeypatch)
+    stages.raises["taz_tests"] = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt):
+        dev.cmd_test_prebuilt(_PREBUILT, libuv=["legacy"], timeout=900)
+    assert stages.order == ["taz_tests"]
+
+
+@pytest.mark.parametrize(
+    ("break_it", "message"),
+    [
+        ("stale", "was built at deadbeef, HEAD is"),
+        ("no-helper", "tests/taz_test_sleeper.exe missing"),
+        ("no-runner", "libuv-test/legacy/build/uv_run_tests_a.exe missing"),
+    ],
+)
+def test_test_prebuilt_refuses_before_any_stage(
+    prebuilt_tree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    break_it: str,
+    message: str,
+) -> None:
+    if break_it == "stale":
+        (prebuilt_tree / ".taz-source").write_text("deadbeef clean\n")
+    elif break_it == "no-helper":
+        (prebuilt_tree / "tests/taz_test_sleeper.exe").unlink()
+    else:
+        (prebuilt_tree / "libuv-test/legacy/build/uv_run_tests_a.exe").unlink()
+    stages = _Stages(monkeypatch)
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        dev.cmd_test_prebuilt(_PREBUILT, libuv=["legacy"], timeout=900)
+    assert stages.calls == []
+
+
+def test_test_prebuilt_fails_clearly_off_windows(
+    prebuilt_tree: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stages = _Stages(monkeypatch)
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    command = f"just win --with-build {_PREBUILT} test-prebuilt {_PREBUILT}"
+    with pytest.raises(SystemExit, match=re.escape(command)):
+        dev.cmd_test_prebuilt(_PREBUILT, libuv=["legacy"], timeout=900)
+    assert stages.calls == []
+
+
+def test_test_prebuilt_takes_only_a_mingw_preset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stages = _Stages(monkeypatch)
+    with pytest.raises(SystemExit, match="takes a mingw preset"):
+        dev.cmd_test_prebuilt("windows-release", libuv=["legacy"], timeout=900)
+    assert stages.calls == []
+
+
+@pytest.mark.parametrize(
+    ("flags", "libuv", "timeout"),
+    [
+        ([], ["legacy"], 900),
+        (
+            ["--libuv", "stock,legacy,forced", "--timeout", "420"],
+            ["stock", "legacy", "forced"],
+            420,
+        ),
+        # `just` on Windows hands the flags to PowerShell, which splits an
+        # unquoted a,b,c into three arguments.
+        (["--libuv", "stock", "legacy", "forced"], ["stock", "legacy", "forced"], 900),
+    ],
+)
+def test_main_dispatches_test_prebuilt(
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    libuv: list[str],
+    timeout: int,
+) -> None:
+    seen: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(dev, "cmd_test_prebuilt", lambda p, **kw: seen.append((p, kw)))
+    dev.main(["test-prebuilt", _PREBUILT, *flags])
+    assert seen == [(_PREBUILT, {"libuv": libuv, "timeout": timeout})]
+
+
+@pytest.mark.parametrize("value", ["legacy,nonsense", ","])
+def test_main_rejects_an_unknown_libuv_variant(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    monkeypatch.setattr(
+        dev, "cmd_test_prebuilt", lambda *_a, **_k: pytest.fail("must not run")
+    )
+    with pytest.raises(SystemExit, match="--libuv takes"):
+        dev.main(["test-prebuilt", _PREBUILT, "--libuv", value])
+
+
+def test_justfile_test_prebuilt_has_no_build_dependency() -> None:
+    planned = _just_dry_run(
+        "test-prebuilt", _PREBUILT, "--libuv", "stock,legacy"
+    ).strip()
+    assert planned.endswith(f"dev.py test-prebuilt {_PREBUILT} --libuv stock,legacy")
+    assert len(planned.splitlines()) == 1
+
+
+# --- test-c refuses a cross-build before building it --------------------------
+
+
+@pytest.mark.parametrize("preset", ["mingw-i686-release", "mingw-x86_64-release"])
+def test_test_c_guard_refuses_a_mingw_preset_off_windows(
+    monkeypatch: pytest.MonkeyPatch, preset: str
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    command = f"just win --with-build {preset} test-prebuilt {preset}"
+    with pytest.raises(SystemExit, match=re.escape(command)) as exc:
+        dev.main(["test-c-guard", preset])
+    assert "Windows cross-build" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    ("windows", "preset"),
+    [(False, "linux-debug"), (False, "linux-musl-release"), (True, "windows-debug")],
+)
+def test_test_c_guard_lets_native_presets_through(
+    monkeypatch: pytest.MonkeyPatch, windows: bool, preset: str
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", windows)
+    dev.main(["test-c-guard", preset])
+
+
+def test_justfile_test_c_runs_the_guard_before_anything_builds() -> None:
+    planned = _just_dry_run("test-c", "mingw-i686-release").splitlines()
+    assert planned[0].endswith("dev.py test-c-guard mingw-i686-release")
+    assert any("dev.py configure mingw-i686-release" in line for line in planned[1:])
+
+
+@pytest.mark.parametrize("arch", ["i686", "x86_64"])
+def test_mingw_forced_accepts_what_the_msvc_forced_run_accepts(arch: str) -> None:
+    # Both runners keep libuv's asserts on, so udp_open's assert(0) fails
+    # both; a mingw-only entry would be a new finding.
+    msvc = dev.LIBUV_TEST_ACCEPTED[("Windows", "native", "forced")]
+    mingw = dev.LIBUV_TEST_ACCEPTED[("Windows", f"mingw-{arch}", "forced")]
+    assert mingw == msvc
+    assert "udp_open" in mingw

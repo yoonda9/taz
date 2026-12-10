@@ -22,6 +22,8 @@ assert _SPEC is not None and _SPEC.loader is not None
 win: ModuleType = importlib.util.module_from_spec(_SPEC)
 sys.modules["win"] = win  # @dataclass looks its module up here
 _SPEC.loader.exec_module(win)
+# The tools/dev.py that win.py imported its build-tree check from.
+dev: ModuleType = sys.modules["dev"]
 
 PRESET = "mingw-i686-release"
 
@@ -46,17 +48,26 @@ HEAD = "06c7be2" + "0" * 33
 
 @pytest.fixture
 def build_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(win, "ROOT", tmp_path)
-    monkeypatch.setattr(win, "git_head", lambda: HEAD)
+    # The build-tree check is dev.py's, so it reads that module's globals.
+    monkeypatch.setattr(dev, "ROOT", tmp_path)
+    monkeypatch.setattr(dev, "git_head", lambda: HEAD)
     return tmp_path
 
 
-def _make_tree(root: Path, preset: str = PRESET, source: str = f"{HEAD} clean") -> Path:
+def _make_tree(
+    root: Path,
+    preset: str = PRESET,
+    source: str = f"{HEAD} clean",
+    libuv: Sequence[str] = dev.LIBUV_TEST_VARIANT_NAMES,
+) -> Path:
+    """A cross-built tree with the runners of `libuv`, every stamp `source`."""
     d = root / "daemon" / "build" / preset
-    d.mkdir(parents=True)
-    for f in win.BUILD_TREE_FILES:
-        (d / f).write_bytes(b"MZ")
-    (d / win.BUILD_SOURCE_FILE).write_text(source + "\n")
+    for f in dev.build_tree_files(libuv):
+        (d / f).parent.mkdir(parents=True, exist_ok=True)
+        if f.endswith(dev.BUILD_SOURCE_FILE):
+            (d / f).write_text(source + "\n")
+        else:
+            (d / f).write_bytes(b"MZ")
     return d
 
 
@@ -151,7 +162,7 @@ def test_cmd_run_refuses_a_tree_that_is_not_heads_build(
         if tree == "no-exe":
             (d / "tazd.exe").unlink()
         if tree == "no-source":
-            (d / win.BUILD_SOURCE_FILE).unlink()
+            (d / dev.BUILD_SOURCE_FILE).unlink()
 
     def boom(*_a: Any, **_k: Any) -> None:
         raise AssertionError("no VM call expected")
@@ -167,38 +178,67 @@ def test_build_tree_problem_accepts_heads_clean_build(build_root: Path) -> None:
     assert win.build_tree_problem(PRESET) is None
 
 
-def test_put_build_tree_creates_the_directory_then_scps(
+def test_put_build_tree_creates_each_directory_then_scps_its_files(
     build_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     tree = _make_tree(build_root)
-    ssh_calls: list[str] = []
-    runs: list[list[str]] = []
+    events: list[tuple[str, Any]] = []
 
     def fake_ssh(_cfg: Any, ip: str, command: str, **_k: Any) -> str:
-        ssh_calls.append(f"{ip}: {command}")
+        assert ip == "10.0.0.7"
+        events.append(("ssh", command))
         return ""
 
     def fake_run(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
-        runs.append(cmd)
+        events.append(("scp", cmd))
         return subprocess.CompletedProcess(cmd, 0)
 
     monkeypatch.setattr(win, "ssh", fake_ssh)
     monkeypatch.setattr(subprocess, "run", fake_run)
     cfg = _cfg(tmp_path)
-    assert win.put_build_tree(cfg, "10.0.0.7", PRESET) == 0
-    assert len(ssh_calls) == 1
-    assert "10.0.0.7" in ssh_calls[0]
     assert (
-        f"New-Item -ItemType Directory -Force -Path 'C:/taz/daemon/build/{PRESET}'"
-        in (ssh_calls[0])
+        win.put_build_tree(cfg, "10.0.0.7", PRESET, ["stock", "legacy", "forced"]) == 0
     )
-    (scp,) = runs
-    assert scp[0] == "scp"
-    assert win.ssh_options(cfg) == scp[1 : 1 + len(win.ssh_options(cfg))]
-    # Never a password prompt that hangs the run.
-    assert "BatchMode=yes" in scp
-    assert str(tree / "tazd.exe") in scp
-    assert scp[-1] == f"user@10.0.0.7:C:/taz/daemon/build/{PRESET}/"
+
+    groups = {
+        "": ["tazd.exe", ".taz-source"],
+        "tests/": [
+            f"tests/{name}.exe"
+            for name in (
+                "taz_tests",
+                "taz_test_sleeper",
+                "taz_test_grandchild",
+                "taz_test_treeparent",
+                "taz_test_exiter",
+                "taz_test_format",
+            )
+        ],
+        **{
+            f"libuv-test/{v}/build/": [
+                f"libuv-test/{v}/build/uv_run_tests_a.exe",
+                f"libuv-test/{v}/build/uv_run_tests_a_no_ext",
+                f"libuv-test/{v}/build/.taz-source",
+            ]
+            for v in ("stock", "legacy", "forced")
+        },
+    }
+    # Each directory is made before the files that go into it are copied.
+    assert [kind for kind, _ in events] == ["ssh", "scp"] * len(groups)
+    options = win.ssh_options(cfg)
+    for (sub, files), (_, mkdir), (_, scp) in zip(
+        groups.items(), events[::2], events[1::2], strict=True
+    ):
+        remote = f"C:/taz/daemon/build/{PRESET}/{sub}"
+        assert (
+            f"New-Item -ItemType Directory -Force -Path '{remote.rstrip('/')}'" in mkdir
+        )
+        assert scp[0] == "scp"
+        assert scp[1 : 1 + len(options)] == options
+        # Never a password prompt that hangs the run.
+        assert "BatchMode=yes" in scp
+        sources = scp[scp.index("BatchMode=yes") + 1 : -1]
+        assert sources == [str(tree / f) for f in files]
+        assert scp[-1] == f"user@10.0.0.7:{remote}"
 
 
 def test_put_build_tree_returns_scps_exit_code(
@@ -206,10 +246,16 @@ def test_put_build_tree_returns_scps_exit_code(
 ) -> None:
     _make_tree(build_root)
     monkeypatch.setattr(win, "ssh", lambda *_a, **_k: "")
-    monkeypatch.setattr(
-        subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(cmd, 7)
-    )
-    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET) == 7
+    runs: list[list[str]] = []
+
+    def fail(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        runs.append(cmd)
+        return subprocess.CompletedProcess(cmd, 7)
+
+    monkeypatch.setattr(subprocess, "run", fail)
+    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET, ["legacy"]) == 7
+    # The first failed copy ends it.
+    assert len(runs) == 1
 
 
 def test_put_build_tree_stops_when_the_directory_cannot_be_made(
@@ -222,7 +268,28 @@ def test_put_build_tree_stops_when_the_directory_cannot_be_made(
         raise AssertionError("scp must not run")
 
     monkeypatch.setattr(subprocess, "run", boom)
-    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET) == 1
+    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET, ["legacy"]) == 1
+
+
+def test_put_build_tree_copies_only_the_runners_asked_for(
+    build_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _make_tree(build_root, libuv=["legacy"])
+    copied: list[str] = []
+    monkeypatch.setattr(win, "ssh", lambda *_a, **_k: "")
+
+    def fake_run(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        copied.extend(cmd[cmd.index("BatchMode=yes") + 1 : -1])
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET, ()) == 0
+    assert not any("libuv-test" in f for f in copied)
+    copied.clear()
+    assert win.put_build_tree(_cfg(tmp_path), "10.0.0.7", PRESET, ["legacy"]) == 0
+    assert {Path(f).parent.parent.name for f in copied if "libuv-test" in f} == {
+        "legacy"
+    }
 
 
 def test_cmd_run_copies_after_the_push_and_before_the_recipe(
@@ -240,7 +307,14 @@ def test_cmd_run_copies_after_the_push_and_before_the_recipe(
         return run
 
     monkeypatch.setattr(win, "push_head", step("push"))
-    monkeypatch.setattr(win, "put_build_tree", step("put"))
+    puts: list[Any] = []
+
+    def put(*args: Any) -> int:
+        order.append("put")
+        puts.append(args[3])
+        return 0
+
+    monkeypatch.setattr(win, "put_build_tree", put)
 
     def fake_run(cmd: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
         order.append("recipe")
@@ -251,6 +325,58 @@ def test_cmd_run_copies_after_the_push_and_before_the_recipe(
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert win.cmd_run(_cfg(tmp_path), ["smoke-prebuilt", PRESET], PRESET) == 0
     assert order == ["push", "put", "recipe"]
+    # smoke-prebuilt runs only tazd: no libuv runner is copied.
+    assert puts == [()]
+
+
+@pytest.mark.parametrize(
+    ("args", "libuv"),
+    [
+        (["smoke-prebuilt", PRESET], ()),
+        (["test-prebuilt", PRESET], ("legacy",)),
+        (
+            ["test-prebuilt", PRESET, "--libuv", "stock,legacy,forced"],
+            ("stock", "legacy", "forced"),
+        ),
+    ],
+)
+def test_cmd_run_needs_only_the_runners_its_recipe_runs(
+    build_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    args: list[str],
+    libuv: tuple[str, ...],
+) -> None:
+    # Right after `just build`: no runner built yet, unless the recipe needs it.
+    _make_tree(build_root, libuv=libuv)
+    monkeypatch.setattr(win, "cmd_up", lambda _c: "10.0.0.7")
+    monkeypatch.setattr(win, "push_head", lambda *_a: 0)
+    puts: list[Any] = []
+
+    def put(*args: Any) -> int:
+        puts.append(args[3])
+        return 0
+
+    monkeypatch.setattr(win, "put_build_tree", put)
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0)
+    )
+    assert win.cmd_run(_cfg(tmp_path), args, PRESET) == 0
+    assert puts == [libuv]
+
+
+def test_cmd_run_refuses_a_stale_runner_the_recipe_needs(
+    build_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    tree = _make_tree(build_root, libuv=["legacy"])
+    (tree / "libuv-test/legacy/build/.taz-source").write_text("deadbeef clean\n")
+    monkeypatch.setattr(win, "cmd_up", lambda _c: pytest.fail("no VM call expected"))
+    args = ["test-prebuilt", PRESET]
+    assert win.cmd_run(_cfg(tmp_path), args, PRESET) == 1
+    assert "the libuv legacy runner in daemon/build/" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(("push_code", "put_code"), [(5, 0), (0, 6)])

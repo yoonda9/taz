@@ -14,12 +14,18 @@ Usage: win.py COMMAND | [--with-build PRESET] RECIPE [ARGS...]
     RECIPE [ARGS]    push HEAD to the VM's C:\\taz, then run `just RECIPE ARGS`
                      there (`run RECIPE` if a recipe is named like a command)
     --with-build PRESET   before RECIPE (or `run RECIPE`): after the push, also
-                     copy the tazd.exe that `just build PRESET` cross-built here
-                     (daemon/build/PRESET) to the same path in C:\\taz, e.g.
-                     `--with-build mingw-i686-release smoke-prebuilt
-                     mingw-i686-release`. The VM gets HEAD, so the tree must
-                     be a build of HEAD with daemon/ committed (`just
-                     configure` records what it was built from).
+                     copy the test set of the tree cross-built here
+                     (daemon/build/PRESET: tazd.exe, .taz-source, the test
+                     exes, and libuv's runner with its stamp for each variant
+                     the recipe runs: test-prebuilt's --libuv, libuv-test's
+                     variant with --preset, none for smoke-prebuilt) to the
+                     same paths in C:\\taz, e.g. `--with-build
+                     mingw-i686-release test-prebuilt mingw-i686-release`.
+                     That takes `just build PRESET`, then `just libuv-test
+                     VARIANT --preset PRESET` for each variant. The VM gets
+                     HEAD, so every stamp must name HEAD with daemon/ and
+                     tools/dev.py committed (`just build` and `just libuv-test
+                     --preset` record what they were built from).
 
 Settings come from the environment, falling back to the repo's .env:
     PVE_URL, PVE_TOKEN_ID, PVE_TOKEN   Proxmox API host and token (required)
@@ -44,8 +50,18 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+
+# tools/ is not a package: dev.py is found next to this file. It owns the check
+# that a cross-built tree is HEAD's, which `just test-prebuilt` runs again.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from dev import (
+    build_tree_dir,
+    build_tree_files,
+    build_tree_problem,
+    with_build_libuv,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE_REPO = "C:/taz"
@@ -59,10 +75,6 @@ REMOTE_ENV = {
     "UV_LOCKED": "1",
     "TAZ_DAEMON": "daemon/build/windows-debug/tazd.exe",
 }
-# What `--with-build` copies out of daemon/build/PRESET (paths relative to it).
-BUILD_TREE_FILES = ("tazd.exe",)
-# Written by `just configure` (tools/dev.py's BUILD_SOURCE_FILE).
-BUILD_SOURCE_FILE = ".taz-source"
 # main()'s own commands; everything else is a recipe for the VM.
 LOCAL_COMMANDS = frozenset({"up", "ssh", "reset", "down"})
 WAIT_SECONDS = 600
@@ -332,94 +344,48 @@ def push_head(cfg: Config, ip: str) -> int:
     ).returncode
 
 
-def build_tree_dir(preset: str) -> Path:
-    return ROOT / "daemon" / "build" / preset
-
-
-def missing_build_files(preset: str) -> list[str]:
-    return [f for f in BUILD_TREE_FILES if not (build_tree_dir(preset) / f).is_file()]
-
-
-def git_head() -> str | None:
-    result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.stdout.strip() if result.returncode == 0 else None
-
-
-def build_tree_problem(preset: str) -> str | None:
-    """Why daemon/build/PRESET is not a build of HEAD to copy, or None.
-
-    `just configure` records `<sha> clean|dirty` in BUILD_SOURCE_FILE: the
-    commit and whether daemon/ had uncommitted changes. The VM gets HEAD, so
-    a binary built from anything else would be checked against the wrong
-    sources (and its --version names HEAD all the same when it was dirty).
-    """
-    tree = build_tree_dir(preset)
-    if not tree.is_dir():
-        return (
-            f"no daemon/build/{preset}: --with-build takes the preset that `just "
-            "build` cross-built here, then the recipe"
+def put_build_tree(cfg: Config, ip: str, preset: str, libuv: Sequence[str]) -> int:
+    """Copy a locally cross-built preset's test set, with the libuv runners of
+    the variants in `libuv`, into C:\\taz."""
+    root = f"{REMOTE_REPO}/daemon/build/{preset}"
+    # scp flattens the paths of its sources, so it is run once per directory.
+    groups: dict[PurePosixPath, list[str]] = {}
+    for f in build_tree_files(libuv):
+        groups.setdefault(PurePosixPath(f).parent, []).append(f)
+    for directory, files in groups.items():
+        # PurePosixPath drops the "." of the files at the top of the tree.
+        remote = str(PurePosixPath(root) / directory)
+        # scp does not create directories, and a fresh clone has none of these.
+        command = (
+            f"New-Item -ItemType Directory -Force -Path {ps_quote(remote)} | Out-Null"
         )
-    if missing := missing_build_files(preset):
-        return (
-            f"{', '.join(missing)} missing from daemon/build/{preset}; "
-            f"run `just build {preset}` first"
-        )
-    source = tree / BUILD_SOURCE_FILE
-    recorded = source.read_text().split() if source.is_file() else []
-    if len(recorded) != 2:
-        return (
-            f"daemon/build/{preset} does not record the commit it was built "
-            f"from; run `just build {preset}`"
-        )
-    sha, state = recorded
-    if state != "clean":
-        return (
-            f"daemon/build/{preset} was built with uncommitted changes under "
-            f"daemon/, but the VM gets HEAD: commit, then `just build {preset}`"
-        )
-    if sha != (head := git_head()):
-        return (
-            f"daemon/build/{preset} was built at {sha[:12]}, HEAD is "
-            f"{(head or 'unknown')[:12]}: run `just build {preset}`"
-        )
-    return None
-
-
-def put_build_tree(cfg: Config, ip: str, preset: str) -> int:
-    """Copy BUILD_TREE_FILES of a locally cross-built preset into C:\\taz."""
-    remote = f"{REMOTE_REPO}/daemon/build/{preset}"
-    # scp does not create the directory, and a fresh clone has no such preset.
-    command = f"New-Item -ItemType Directory -Force -Path {ps_quote(remote)} | Out-Null"
-    if ssh(cfg, ip, command) is None:
-        print(f"error: could not create {remote} on the VM", file=sys.stderr)
-        return 1
-    return subprocess.run(
-        [
-            "scp",
-            *ssh_options(cfg),
-            "-o",
-            "BatchMode=yes",
-            *(str(build_tree_dir(preset) / f) for f in BUILD_TREE_FILES),
-            f"{cfg.user}@{ip}:{remote}/",
-        ],
-        check=False,
-    ).returncode
+        if ssh(cfg, ip, command) is None:
+            print(f"error: could not create {remote} on the VM", file=sys.stderr)
+            return 1
+        if code := subprocess.run(
+            [
+                "scp",
+                *ssh_options(cfg),
+                "-o",
+                "BatchMode=yes",
+                *(str(build_tree_dir(preset) / f) for f in files),
+                f"{cfg.user}@{ip}:{remote}/",
+            ],
+            check=False,
+        ).returncode:
+            return code
+    return 0
 
 
 def cmd_run(cfg: Config, args: Sequence[str], with_build: str | None = None) -> int:
-    if with_build and (why := build_tree_problem(with_build)):
+    libuv = with_build_libuv(args)
+    if with_build and (why := build_tree_problem(with_build, libuv)):
         print(f"error: {why}", file=sys.stderr)
         return 1
     ip = cmd_up(cfg)
     if code := push_head(cfg, ip):
         return code
-    if with_build and (code := put_build_tree(cfg, ip, with_build)):
+    if with_build and (code := put_build_tree(cfg, ip, with_build, libuv)):
         return code
     exports = "; ".join(f"$env:{k}={ps_quote(v)}" for k, v in REMOTE_ENV.items())
     recipe = " ".join(ps_quote(a) for a in args)

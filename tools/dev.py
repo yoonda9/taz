@@ -17,9 +17,13 @@ Subcommands:
                          recipe's series, freshly applied, equals upstream with the
                          TAZ macros off (check)
     libuv-test VARIANT [--build-only] [--baseline results.json] [--jobs N]
+               [--preset MINGW_PRESET]
                          build the recipe's libuv series (stock|legacy|forced) and
                          run uv_run_tests_a test by test; logs go to out/libuv-test/;
-                         with --baseline, tests the baseline lacks are reported
+                         with --baseline, tests the baseline lacks are reported.
+                         With --preset, Linux cross-builds the runner under
+                         daemon/build/PRESET/libuv-test/ and Windows runs that
+                         prebuilt runner (logs in out/libuv-test/PRESET/)
     libuv-imports VARIANT   dumpbin the built libuv.lib (Windows) and fail on post-XP
                          imports (legacy/forced) or a missing modern import (stock);
                          also fails if legacy/forced still names a sync primitive
@@ -27,8 +31,15 @@ Subcommands:
     deps PRESET          conan install (preset's profiles, daemon/conan.lock)
     lock-deps PRESET     re-resolve daemon/conan.lock to the newest Conan revisions
     configure PRESET     deps + cmake --preset
+    build PRESET         cmake --build, then record the commit in .taz-source
     conan-cache-key PRESET   CI cache key for the Conan packages a preset needs
     conan-cache-trim [PRESET]   drop what a restored CI package cache never uses
+    test-prebuilt PRESET [--libuv stock,legacy,forced] [--timeout S]
+                         Windows: run every suite against a mingw preset's tree
+                         cross-built at HEAD on Linux (C tests, format check,
+                         pytest, the SYSTEM lane, libuv's runners); all run,
+                         then it fails if any did
+    test-c-guard PRESET  refuse `just test-c` for a cross-build before it builds
     cmake ARGS...        run cmake; on Windows, load the MSVC environment first
     ctest ARGS...        run ctest; same MSVC environment handling
     proto [--check]      regenerate Python + C protobuf code (or verify no diff)
@@ -80,11 +91,13 @@ import tarfile
 import tempfile
 import time
 import tomllib
+import traceback
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
+from functools import partial
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import NamedTuple, TextIO
 
@@ -133,6 +146,78 @@ def run(
     if check and result.returncode != 0:
         sys.exit(result.returncode)
     return result.returncode
+
+
+def kill_tree(pid: int) -> None:
+    """Kill a process and every descendant it still has, the process first so
+    that it starts no more. A descendant whose parent already exited is not
+    found from it (Windows does not reparent): see kill_running_under."""
+    try:
+        parent = psutil.Process(pid)
+        procs = [parent, *parent.children(recursive=True)]
+    except psutil.Error:
+        return
+    for proc in procs:
+        with contextlib.suppress(psutil.Error):
+            proc.kill()
+    psutil.wait_procs(procs, timeout=10)
+
+
+def kill_running_under(directory: Path) -> list[int]:
+    """Kill every process whose executable lies under `directory` and return
+    the pids: what a killed run started there and left without a parent."""
+    root = os.path.normcase(str(directory.resolve())) + os.sep
+    found: list[psutil.Process] = []
+    for proc in psutil.process_iter(["exe"]):
+        with contextlib.suppress(psutil.Error):
+            exe = proc.info["exe"]
+            if (
+                proc.pid != os.getpid()
+                and exe
+                and os.path.normcase(exe).startswith(root)
+            ):
+                found.append(proc)
+    for proc in found:
+        with contextlib.suppress(psutil.Error):
+            proc.kill()
+    psutil.wait_procs(found, timeout=10)
+    return [proc.pid for proc in found]
+
+
+def run_bounded(
+    cmd: Sequence[str | Path],
+    *,
+    timeout: float,
+    cwd: Path = ROOT,
+    strays: Path | None = None,
+) -> None:
+    """run() with a time limit: past it, kill the command's process tree, and
+    whatever still runs from under `strays`, then exit with an error. Exits
+    with the command's status if it failed."""
+    printable = " ".join(str(c) for c in cmd)
+    print(f"$ {printable}", flush=True)
+    proc = subprocess.Popen([str(c) for c in cmd], cwd=cwd)
+
+    def kill() -> None:
+        kill_tree(proc.pid)
+        proc.wait()
+        if strays is not None:
+            kill_running_under(strays)
+
+    try:
+        status = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill()
+        sys.exit(
+            f"error: {Path(str(cmd[0])).name} still ran after {timeout:.0f}s; "
+            "killed it and its child processes"
+        )
+    except BaseException:
+        # Ctrl-C (or any error here) must not leave the run behind.
+        kill()
+        raise
+    if status != 0:
+        sys.exit(status)
 
 
 def files_under(dirs: Iterable[Path], suffixes: tuple[str, ...]) -> list[Path]:
@@ -749,13 +834,21 @@ def cmd_lock_deps(preset: str) -> None:
     )
 
 
-# The commit a build tree was last configured from, and whether daemon/ had
-# uncommitted changes then: `<sha> clean|dirty`, or `unknown` outside git.
-# `just win --with-build` reads it to refuse a binary that is not HEAD's.
+# The commit a build tree was last built from, and whether BUILD_SOURCE_PATHS
+# had uncommitted changes then: `<sha> clean|dirty`, or `unknown` outside git.
+# Written only once a build succeeds (a failed one leaves none), and the same
+# for each cross-built libuv runner; build_tree_problem reads them to refuse a
+# binary that is not HEAD's.
 BUILD_SOURCE_FILE = ".taz-source"
+# What a stamp vouches for: the sources, the patch series and the profiles
+# live under daemon/, the toolchain pin and the runners' flags in
+# tools/dev.py.
+BUILD_SOURCE_PATHS = ("daemon", "tools/dev.py")
+BUILD_SOURCE_SCOPE = "daemon/ or tools/dev.py"
 
 
-def build_source() -> str:
+def build_source(paths: Sequence[str] = BUILD_SOURCE_PATHS) -> str:
+    """`<HEAD sha> clean|dirty`, dirty when any of `paths` differs from HEAD."""
     head = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=ROOT,
@@ -766,9 +859,18 @@ def build_source() -> str:
     if head.returncode != 0:
         return "unknown"
     dirty = subprocess.run(
-        ["git", "diff", "--quiet", "HEAD", "--", "daemon"], cwd=ROOT, check=False
+        ["git", "diff", "--quiet", "HEAD", "--", *paths], cwd=ROOT, check=False
     ).returncode
     return f"{head.stdout.strip()} {'dirty' if dirty else 'clean'}"
+
+
+def source_after_build(before: str) -> str:
+    """The stamp for a build that started at `before`: dirty if the sources
+    or HEAD changed while it ran, since a file saved then may or may not
+    have been compiled in."""
+    if before == "unknown" or build_source() == before:
+        return before
+    return f"{before.split()[0]} dirty"
 
 
 def cmd_configure(preset: str) -> None:
@@ -795,9 +897,195 @@ def cmd_configure(preset: str) -> None:
         cmd.append("--fresh")
     if seen != digest:
         stamp.write_text("pending\n")
+    # Until `build` succeeds, the tree's binaries are not this source's.
+    (build / BUILD_SOURCE_FILE).unlink(missing_ok=True)
     run(cmd)
     stamp.write_text(digest + "\n")
-    (build / BUILD_SOURCE_FILE).write_text(build_source() + "\n")
+
+
+def cmd_build(preset: str) -> None:
+    """Build a configured preset, then record what it was built from."""
+    build = ROOT / "daemon" / "build" / preset
+    source = build_source()
+    (build / BUILD_SOURCE_FILE).unlink(missing_ok=True)
+    ensure_msvc_env()
+    run([tool("cmake"), "--build", build])
+    (build / BUILD_SOURCE_FILE).write_text(source_after_build(source) + "\n")
+
+
+# ---------------------------------------------------------------------------
+# A cross-built tree (`just win --with-build`, `just test-prebuilt`)
+# ---------------------------------------------------------------------------
+LIBUV_TEST_VARIANT_NAMES = ("stock", "legacy", "forced")
+_BUILD_TREE_TEST_EXES = (
+    "taz_tests",
+    "taz_test_sleeper",
+    "taz_test_grandchild",
+    "taz_test_treeparent",
+    "taz_test_exiter",
+    "taz_test_format",
+)
+
+
+def _libuv_runner_files(variant: str) -> tuple[str, str, str]:
+    """libuv's runner, the copy its spawn_no_ext test launches and the
+    runner's own commit stamp. The copy has no extension (CMake's POST_BUILD
+    copy), so it must travel with the .exe or that test cannot find its
+    helper. `just build` never rebuilds a runner, so the tree's stamp cannot
+    vouch for it."""
+    build = f"libuv-test/{variant}/build"
+    return (
+        f"{build}/uv_run_tests_a.exe",
+        f"{build}/uv_run_tests_a_no_ext",
+        f"{build}/{BUILD_SOURCE_FILE}",
+    )
+
+
+def build_tree_files(
+    libuv: Sequence[str] = LIBUV_TEST_VARIANT_NAMES,
+) -> tuple[str, ...]:
+    """What testing a cross-built daemon/build/PRESET takes, relative to it:
+    tazd, the commit stamp, the C test binaries and libuv's runner (with its
+    stamp) for each variant in `libuv`."""
+    return (
+        "tazd.exe",
+        BUILD_SOURCE_FILE,
+        *(f"tests/{name}.exe" for name in _BUILD_TREE_TEST_EXES),
+        *(f for variant in libuv for f in _libuv_runner_files(variant)),
+    )
+
+
+# test-prebuilt's libuv variants when --libuv is not given (CI's set).
+TEST_PREBUILT_LIBUV_DEFAULT = ("legacy",)
+
+
+def with_build_libuv(args: Sequence[str]) -> tuple[str, ...]:
+    """The libuv runners `just win --with-build PRESET RECIPE ARGS...` needs:
+    test-prebuilt's --libuv variants, libuv-test's variant when it runs a
+    prebuilt runner (--preset), and none for any other recipe (such as
+    smoke-prebuilt, which runs only tazd)."""
+    parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
+    if args and args[0] == "test-prebuilt":
+        parser.add_argument(
+            "--libuv", nargs="+", default=list(TEST_PREBUILT_LIBUV_DEFAULT)
+        )
+        known, _ = parser.parse_known_args(args[1:])
+        return tuple(parse_libuv_variants(known.libuv))
+    if args and args[0] == "libuv-test":
+        # libuv-test's own options, so that none of their values is taken
+        # for the variant; a command it would refuse needs no runner.
+        parser.add_argument("variant", nargs="?")
+        parser.add_argument("--build-only", action="store_true")
+        parser.add_argument("--baseline")
+        parser.add_argument("--jobs")
+        parser.add_argument("--preset")
+        try:
+            known, _ = parser.parse_known_args(args[1:])
+        except argparse.ArgumentError:
+            return ()
+        if known.preset and known.variant in LIBUV_TEST_VARIANT_NAMES:
+            return (known.variant,)
+    return ()
+
+
+def build_tree_dir(preset: str) -> Path:
+    return ROOT / "daemon" / "build" / preset
+
+
+def missing_build_files(
+    preset: str, libuv: Sequence[str] = LIBUV_TEST_VARIANT_NAMES
+) -> list[str]:
+    tree = build_tree_dir(preset)
+    return [f for f in build_tree_files(libuv) if not (tree / f).is_file()]
+
+
+def git_head() -> str | None:
+    result = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _stamp_problem(stamp: Path, what: str, scope: str, fix: str) -> str | None:
+    """Why the `<sha> clean|dirty` in `stamp` is not HEAD's, or None."""
+    recorded = stamp.read_text().split() if stamp.is_file() else []
+    if len(recorded) != 2:
+        return f"{what} does not record the commit it was built from; run {fix}"
+    sha, state = recorded
+    if state != "clean":
+        return (
+            f"{what} was built with uncommitted changes under {scope}: commit, "
+            f"then run {fix}"
+        )
+    if sha != (head := git_head()):
+        built, now = sha[:12], (head or "unknown")[:12]
+        return f"{what} was built at {built}, HEAD is {now}: run {fix}"
+    return None
+
+
+def build_tree_problem(
+    preset: str, libuv: Sequence[str] = LIBUV_TEST_VARIANT_NAMES
+) -> str | None:
+    """Why daemon/build/PRESET is not a build of HEAD to test, or None.
+
+    A successful `just build` records `<sha> clean|dirty` in BUILD_SOURCE_FILE:
+    the commit and whether BUILD_SOURCE_PATHS had uncommitted changes; `just libuv-test
+    VARIANT --preset PRESET` does the same for its runner. The tests (and the
+    VM, which gets HEAD) come from this checkout, so a binary built from
+    anything else would be checked against the wrong sources (and tazd's
+    --version names HEAD all the same when it was dirty). Only the libuv
+    runners of the variants in `libuv` are needed.
+    """
+    tree = build_tree_dir(preset)
+    if not tree.is_dir():
+        return (
+            f"no daemon/build/{preset}: --with-build takes the preset that `just "
+            "build` cross-built here, then the recipe"
+        )
+    build_fix = f"`just build {preset}`"
+    runners = {f: v for v in libuv for f in _libuv_runner_files(v)}
+    stamps = {BUILD_SOURCE_FILE} | {
+        f for f in runners if f.endswith("/" + BUILD_SOURCE_FILE)
+    }
+    # A missing stamp gets its own message below.
+    if absent := [f for f in missing_build_files(preset, libuv) if f not in stamps]:
+        commands = [build_fix] if set(absent) - set(runners) else []
+        commands += list(
+            dict.fromkeys(
+                f"`just libuv-test {runners[f]} --preset {preset}`"
+                for f in absent
+                if f in runners
+            )
+        )
+        return (
+            f"{', '.join(absent)} missing from daemon/build/{preset}; "
+            f"run {', '.join(commands)} first"
+        )
+    if why := _stamp_problem(
+        tree / BUILD_SOURCE_FILE,
+        f"daemon/build/{preset}",
+        BUILD_SOURCE_SCOPE,
+        build_fix,
+    ):
+        return why
+    for variant in libuv:
+        if why := _runner_stamp_problem(preset, variant):
+            return why
+    return None
+
+
+def _runner_stamp_problem(preset: str, variant: str) -> str | None:
+    """Why the cross-built libuv `variant` runner of `preset` is not HEAD's."""
+    return _stamp_problem(
+        build_tree_dir(preset) / _libuv_runner_files(variant)[2],
+        f"the libuv {variant} runner in daemon/build/{preset}",
+        BUILD_SOURCE_SCOPE,
+        f"`just libuv-test {variant} --preset {preset}`",
+    )
 
 
 def cmd_conan_cache_key(preset: str) -> None:
@@ -1487,57 +1775,79 @@ def cmd_libuv_patches(mode: str, *, force: bool) -> None:
 # recipe's own preprocessor definitions) and run libuv's uv_run_tests_a. Not a
 # Conan test(): the Windows variants need the VM and a log-file-only output
 # policy.
+#
+# With --preset the suite is a mingw preset's: cross-built on Linux with that
+# preset's toolchain into daemon/build/<preset>/libuv-test/<variant>/, then run
+# on Windows from the copied runner, which builds nothing there.
 LIBUV_TEST_TREE = ROOT / "out" / "libuv-test"
-LIBUV_TEST_VARIANT_NAMES = ("stock", "legacy", "forced")
-# Tests allowed to fail per (platform.system(), variant), each with a one-line
-# reason, and only after a rerun confirmed the failure. A "*" variant applies
-# to every variant of that platform.
-LIBUV_TEST_ACCEPTED: dict[tuple[str, str], frozenset[str]] = {
+# Tests allowed to fail per (platform.system(), toolchain, variant), each with
+# a one-line reason, and only after a rerun confirmed the failure. A "*" variant
+# applies to every variant of that platform and toolchain. The toolchain is
+# "native" for a run without --preset (the host's own compiler: MSVC on
+# Windows, cc on Linux) and "mingw-<arch>" for a cross-built runner, so that
+# an entry for one build cannot hide a failure of another.
+#
+# The forced build NULLs every pointer that has a fallback, so these run the
+# degraded path on purpose; the legacy variant never gets such a list. The
+# MSVC and mingw runners fail the same tests (the same patches null the same
+# pointers, and both keep libuv's asserts on); fs_symlink_dir skips.
+_WINDOWS_FORCED_ACCEPTED = frozenset(
+    {
+        # ReOpenFile is absent: uv_fs_fchmod returns ENOSYS (src/win/fs.c)
+        "fs_chmod",
+        "fs_fchmod_archive_readonly",
+        # CreateSymbolicLinkW is absent: uv_fs_symlink returns ENOTSUP
+        # (src/win/fs.c), on which fs_symlink_dir skips
+        "fs_file_loop",
+        "fs_fstat_st_dev",
+        "fs_lutime",
+        "fs_readdir_symlink",
+        "fs_symlink_dir",
+        # GetFinalPathNameByHandleW is absent: uv_fs_realpath returns ENOSYS
+        # (src/win/fs.c); fs_symlink_junction makes its junction, then fails there
+        "fs_realpath",
+        "fs_symlink_junction",
+        # ConvertInterfaceIndexToLuid is absent: uv_if_indextoname returns
+        # ENOSYS (src/win/getaddrinfo.c)
+        "ip6_addr_link_local",
+        # CancelSynchronousIo is absent: the blocking read of an anonymous
+        # pipe cannot be interrupted, so closing the pipe waits for its
+        # writer, which the test closes only afterwards (it times out)
+        "pipe_getsockname_blocking",
+        # GetCurrentProcessorNumber is absent: uv_thread_getcpu returns ENOTSUP
+        # (src/win/thread.c)
+        "thread_affinity",
+        # SetFileCompletionNotificationModes is absent: the UDP send
+        # completes through the port instead of inline, the receive of
+        # the same datagram completes first, and the test closes the
+        # handle in both callbacks (handle.c:71, `assert(0)` on a closing
+        # handle); it fails the same way with only that function missing
+        "udp_open",
+    }
+)
+LIBUV_TEST_ACCEPTED: dict[tuple[str, str, str], frozenset[str]] = {
     # The patches touch only src/win, so on Linux every variant is upstream.
-    ("Linux", "*"): frozenset(
+    ("Linux", "native", "*"): frozenset(
         {
             # hosts without multicast loopback never deliver (timeout, alone)
             "udp_multicast_join",
             "udp_multicast_join6",
         }
     ),
-    # The forced build NULLs every pointer that has a fallback, so these run the
-    # degraded path on purpose; the legacy variant never gets such a list.
-    ("Windows", "forced"): frozenset(
-        {
-            # ReOpenFile is absent: uv_fs_fchmod returns ENOSYS
-            "fs_chmod",
-            "fs_fchmod_archive_readonly",
-            # CreateSymbolicLinkW is absent: uv_fs_symlink returns ENOTSUP
-            # (on which fs_symlink_dir skips)
-            "fs_file_loop",
-            "fs_fstat_st_dev",
-            "fs_lutime",
-            "fs_readdir_symlink",
-            "fs_symlink_dir",
-            # GetFinalPathNameByHandleW is absent: uv_fs_realpath returns ENOSYS
-            "fs_realpath",
-            "fs_symlink_junction",
-            # ConvertInterfaceIndexToLuid is absent: uv_if_indextoname is ENOSYS
-            "ip6_addr_link_local",
-            # CancelSynchronousIo is absent: the blocking read of an anonymous
-            # pipe cannot be interrupted, so closing the pipe waits for its
-            # writer, which the test closes only afterwards (it times out)
-            "pipe_getsockname_blocking",
-            # GetCurrentProcessorNumber is absent: uv_thread_getcpu is ENOTSUP
-            "thread_affinity",
-            # SetFileCompletionNotificationModes is absent: the UDP send
-            # completes through the port instead of inline, the receive of
-            # the same datagram completes first, and the test closes the
-            # handle in both callbacks (handle.c:71, `assert(0)` on a closing
-            # handle); it fails the same way with only that function missing
-            "udp_open",
-        }
-    ),
+    ("Windows", "native", "forced"): _WINDOWS_FORCED_ACCEPTED,
+    ("Windows", "mingw-i686", "forced"): _WINDOWS_FORCED_ACCEPTED,
+    ("Windows", "mingw-x86_64", "forced"): _WINDOWS_FORCED_ACCEPTED,
 }
 _TAP_RE = re.compile(r"^(ok|not ok) \d+ - (\S+)(.*)$", re.MULTILINE)
 # A single test's own budget comes from libuv; this only stops a hung runner.
 LIBUV_TEST_RUN_TIMEOUT = 600
+# Extra C flags for a mingw runner. clang makes this an error by default, and
+# upstream's test-tcp-rst.c passes an int* as uv_fileno's HANDLE* (in a
+# callback the test never reaches on Windows). It stays a warning, as under
+# MSVC; it changes no generated code.
+LIBUV_CROSS_TEST_CFLAGS = ("-Wno-error=incompatible-pointer-types",)
+# CMake's Release flags for clang without its -DNDEBUG (see _libuv_test_build).
+LIBUV_CROSS_TEST_RELEASE_FLAGS = "-O3"
 # uv_run_tests_a's exit status for a skipped test (TEST_SKIP in test/task.h).
 LIBUV_TEST_SKIP_STATUS = 7
 
@@ -1782,11 +2092,120 @@ def _libuv_test_one(runner: Path, name: str, src: Path, log: Path) -> str:
     return libuv_test_result(name, status, output)
 
 
+def libuv_cross_dir(preset: str, variant: str) -> Path:
+    """Where a mingw preset's libuv runner is built, and copied to on Windows."""
+    return ROOT / "daemon" / "build" / preset / "libuv-test" / variant
+
+
+def _libuv_test_preset_problem(
+    preset: str, variant: str, *, build_only: bool, baseline: Path | None
+) -> str | None:
+    """Why `libuv-test --preset` cannot do what was asked here, or None."""
+    if not is_mingw_preset(preset):
+        names = ", ".join(f"mingw-{arch}-release" for arch in MINGW_ARCHES)
+        return f"error: libuv-test --preset takes a mingw preset ({names})"
+    on_windows = f"`{win_test_prebuilt_command(preset)}`"
+    if IS_WINDOWS:
+        if build_only:
+            return "error: the mingw runners are cross-built on Linux, not here"
+        runner = libuv_cross_dir(preset, variant) / "build" / "uv_run_tests_a.exe"
+        if not runner.is_file():
+            return (
+                f"error: {runner} not found; cross-build it on Linux, then copy "
+                f"it with {on_windows}"
+            )
+        # A runner an earlier copy left here would be judged against HEAD's
+        # series.
+        if why := _runner_stamp_problem(preset, variant):
+            return f"error: {why} on Linux, then copy it with {on_windows}"
+        return None
+    if why := mingw_host_error():
+        return why
+    if baseline is not None:
+        return (
+            "error: --baseline judges a run, and the mingw runner runs on "
+            f"Windows: {on_windows}"
+        )
+    toolchain = ROOT / "daemon" / "build" / preset / "conan" / "conan_toolchain.cmake"
+    if not toolchain.is_file():
+        return f"error: {toolchain} not found; run `just build {preset}` first"
+    # The runner is compiled with the tree's toolchain file, which only a
+    # build of these sources has brought up to date (a profile edit, say).
+    stamp = build_tree_dir(preset) / BUILD_SOURCE_FILE
+    built = stamp.read_text().strip() if stamp.is_file() else None
+    if built != build_source():
+        return (
+            f"error: daemon/build/{preset} is not a build of the current "
+            f"sources, so its toolchain file may be stale; run `just build "
+            f"{preset}` first"
+        )
+    return None
+
+
+def _libuv_test_build(
+    variant_dir: Path, variant: str, preset: str | None, jobs: int | None
+) -> None:
+    """Configure and build the unpacked series in `variant_dir`."""
+    defines = libuv_test_variants()[variant]
+    words = [] if preset is None else list(LIBUV_CROSS_TEST_CFLAGS)
+    flags = " ".join([*words, *(f"-D{k}={v}" for k, v in defines.items())])
+    # BUILD_TESTING is what libuv's CMake needs for LIBUV_BUILD_TESTS (which
+    # also wants the default shared lib); uv_run_tests_a links the static uv_a.
+    configure: list[str | Path] = [
+        tool("cmake"), "-S", "src", "-B", "build", "-G", "Ninja",
+        "-DBUILD_TESTING=ON", "-DLIBUV_BUILD_TESTS=ON",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    ]  # fmt: skip
+    if preset is None:
+        ensure_msvc_env()
+        configure.append("-DCMAKE_BUILD_TYPE=Debug")
+    else:
+        # Conan renders the preset's profile (compilers, C and linker flags)
+        # into this file, so libuv is compiled like the shipped one, but for
+        # NDEBUG: libuv's own asserts stay on, as in the MSVC runner's Debug
+        # build (they catch a misuse the release build lets pass silently).
+        # The build type is not part of the file.
+        conan = ROOT / "daemon" / "build" / preset / "conan"
+        configure.append(f"-DCMAKE_TOOLCHAIN_FILE={conan / 'conan_toolchain.cmake'}")
+        configure.append("-DCMAKE_BUILD_TYPE=Release")
+        configure.append(f"-DCMAKE_C_FLAGS_RELEASE={LIBUV_CROSS_TEST_RELEASE_FLAGS}")
+    if flags:
+        # _INIT keeps the platform defaults (/W3 /DWIN32 ...) that a plain
+        # CMAKE_C_FLAGS would replace; the toolchain file appends to it.
+        configure.append(f"-DCMAKE_C_FLAGS_INIT={flags}")
+    # Read before the build, as `just build` does for tazd.
+    source = build_source() if preset is not None else None
+    _libuv_test_phase(variant_dir, "configure", configure, variant_dir)
+    build_cmd: list[str | Path] = [tool("cmake"), "--build", "build"]
+    if preset is not None:
+        # The rest of the tree (the shared lib and its runner) is never run.
+        build_cmd += ["--target", "uv_run_tests_a"]
+    if jobs:
+        build_cmd += ["--parallel", str(jobs)]
+    _libuv_test_phase(variant_dir, "build", build_cmd, variant_dir)
+    if source is not None:
+        stamp = variant_dir / "build" / BUILD_SOURCE_FILE
+        stamp.parent.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(source_after_build(source) + "\n")
+
+
 def cmd_libuv_test(
-    variant: str, *, build_only: bool, baseline: Path | None, jobs: int | None
+    variant: str,
+    *,
+    build_only: bool,
+    baseline: Path | None,
+    jobs: int | None,
+    preset: str | None = None,
 ) -> None:
     """Build libuv with the variant's definitions and run its own test suite,
-    one test at a time from a clean tree."""
+    one test at a time from a clean tree. With a mingw `preset`, only build on
+    Linux, and only run (the copied runner) on Windows."""
+    if preset is not None and (
+        why := _libuv_test_preset_problem(
+            preset, variant, build_only=build_only, baseline=baseline
+        )
+    ):
+        sys.exit(why)
     recipe = read_libuv_recipe()
     base: dict[str, str] | None = None
     if baseline is not None:
@@ -1795,39 +2214,40 @@ def cmd_libuv_test(
                 f"error: baseline {baseline} not found; run the stock variant first"
             )
         base = json.loads(baseline.read_text())
-    variant_dir = LIBUV_TEST_TREE / variant
-    src, build = variant_dir / "src", variant_dir / "build"
-    runner = build / ("uv_run_tests_a.exe" if IS_WINDOWS else "uv_run_tests_a")
+    prebuilt = preset is not None and IS_WINDOWS
+    if preset is None:
+        toolchain = "native"
+        variant_dir = LIBUV_TEST_TREE / variant
+        build = variant_dir / "build"
+        runner = build / ("uv_run_tests_a.exe" if IS_WINDOWS else "uv_run_tests_a")
+    else:
+        toolchain = f"mingw-{mingw_arch_for_preset(preset)}"
+        cross_dir = libuv_cross_dir(preset, variant)
+        variant_dir = LIBUV_TEST_TREE / preset / variant if prebuilt else cross_dir
+        build = cross_dir / "build"
+        runner = build / "uv_run_tests_a.exe"
+    src = variant_dir / "src"
     _libuv_test_reap(runner)  # left by an interrupted run, holding build and src
-    shutil.rmtree(build, ignore_errors=True)
+    if not prebuilt:
+        shutil.rmtree(build, ignore_errors=True)
     variant_dir.mkdir(parents=True, exist_ok=True)
     for log in variant_dir.glob("*.log"):
         log.unlink()
     (variant_dir / "results.json").unlink(missing_ok=True)
     print(f"libuv-test: unpack and apply the series ({len(recipe.patches)} patches)")
     _libuv_import(recipe, src, force=True)
-    ensure_msvc_env()
-    defines = libuv_test_variants()[variant]
-    flags = " ".join(f"-D{k}={v}" for k, v in defines.items())
-    # BUILD_TESTING is what libuv's CMake needs for LIBUV_BUILD_TESTS (which
-    # also wants the default shared lib); uv_run_tests_a links the static uv_a.
-    configure = [
-        tool("cmake"), "-S", "src", "-B", "build", "-G", "Ninja",
-        "-DCMAKE_BUILD_TYPE=Debug", "-DBUILD_TESTING=ON", "-DLIBUV_BUILD_TESTS=ON",
-        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-    ]  # fmt: skip
-    if flags:
-        # _INIT keeps the platform defaults (/W3 /DWIN32 ...) that a plain
-        # CMAKE_C_FLAGS would replace.
-        configure.append(f"-DCMAKE_C_FLAGS_INIT={flags}")
-    _libuv_test_phase(variant_dir, "configure", configure, variant_dir)
-    build_cmd = [tool("cmake"), "--build", "build"]
-    if jobs:
-        build_cmd += ["--parallel", str(jobs)]
-    _libuv_test_phase(variant_dir, "build", build_cmd, variant_dir)
-    if build_only:
-        print(f"libuv-test {variant}: built; logs: {variant_dir}")
-        return
+    if not prebuilt:
+        _libuv_test_build(variant_dir, variant, preset, jobs)
+        if preset is not None and not IS_WINDOWS:
+            print(
+                f"libuv-test {variant}: built {runner}; it runs on Windows: "
+                f"`{win_test_prebuilt_command(preset)}`; "
+                f"logs: {variant_dir}"
+            )
+            return
+        if build_only:
+            print(f"libuv-test {variant}: built; logs: {variant_dir}")
+            return
     run_log = variant_dir / "run.log"
     # One process per test, each from a clean tree, so a test that dies
     # cannot leave fixtures that fail the ones after it. libuv's add_test runs
@@ -1846,8 +2266,8 @@ def cmd_libuv_test(
     )
     system = platform.system()
     accepted = LIBUV_TEST_ACCEPTED.get(
-        (system, variant), frozenset()
-    ) | LIBUV_TEST_ACCEPTED.get((system, "*"), frozenset())
+        (system, toolchain, variant), frozenset()
+    ) | LIBUV_TEST_ACCEPTED.get((system, toolchain, "*"), frozenset())
     failures, regressions = libuv_test_verdict(results, accepted, base)
     count = {r: sum(v == r for v in results.values()) for r in ("pass", "skip", "fail")}
     flaky = sorted(n for n, r in results.items() if r == "flaky")
@@ -2162,6 +2582,24 @@ def _ctest_test_dir_name(args: Sequence[str]) -> str:
     return ""
 
 
+def win_test_prebuilt_command(preset: str) -> str:
+    return f"just win --with-build {preset} test-prebuilt {preset}"
+
+
+def _cross_build_refusal(preset: str) -> str:
+    return (
+        f"error: {preset} is a Windows cross-build: its tests cannot run on "
+        f"Linux. Run its suites on Windows: {win_test_prebuilt_command(preset)}"
+    )
+
+
+def cmd_test_c_guard(preset: str) -> None:
+    """Runs before `just test-c` builds anything, so that a preset whose tests
+    cannot run here is refused without spending the build."""
+    if not IS_WINDOWS and is_mingw_preset(preset):
+        sys.exit(_cross_build_refusal(preset))
+
+
 def cmd_passthrough(program: str, args: Sequence[str]) -> None:
     """Run cmake/ctest with the MSVC environment loaded on Windows.
 
@@ -2171,11 +2609,7 @@ def cmd_passthrough(program: str, args: Sequence[str]) -> None:
     if program == "ctest" and not IS_WINDOWS:
         preset = _ctest_test_dir_name(args)
         if is_mingw_preset(preset):
-            sys.exit(
-                f"error: {preset} is a Windows cross-build: its tests cannot run "
-                f"on Linux. To run its tazd.exe on the Windows VM: just win "
-                f"--with-build {preset} smoke-prebuilt {preset}"
-            )
+            sys.exit(_cross_build_refusal(preset))
     ensure_msvc_env()
     run([tool(program), *args])
 
@@ -4190,6 +4624,128 @@ def cmd_smoke_prebuilt(preset: str) -> None:
     print(f"smoke-prebuilt {preset}: pass")
 
 
+def _stage_passed(action: Callable[[], object]) -> bool:
+    """Run one stage of test-prebuilt, turning its exit into a verdict (the
+    SYSTEM lane exits even when it passes) after printing why it failed."""
+    try:
+        action()
+    except SystemExit as e:
+        if e.code in (None, 0):
+            return True
+        reason = e.code if isinstance(e.code, str) else f"error: exit {e.code}"
+        print(reason, file=sys.stderr, flush=True)
+        return False
+    except Exception:
+        traceback.print_exc()
+        return False
+    return True
+
+
+# Time limits of test-prebuilt's stages that have none of their own (the
+# SYSTEM lane takes --timeout, and each libuv test run has its own): several
+# times what they take on the VM (15 s, under 1 s, 205 s), so that a hang
+# still leaves the later stages their time within CI's 35-minute job.
+PREBUILT_STAGE_TIMEOUTS = {"taz_tests": 300, "format": 60, "test-py": 900}
+
+
+def cmd_test_prebuilt(preset: str, *, libuv: Sequence[str], timeout: int) -> None:
+    """Run every suite against a mingw preset's tree that Linux cross-built at
+    HEAD: nothing is built here. Each stage runs whatever the ones before it
+    did, so that one run reports them all."""
+    if not is_mingw_preset(preset):
+        names = ", ".join(f"mingw-{arch}-release" for arch in MINGW_ARCHES)
+        sys.exit(f"error: test-prebuilt takes a mingw preset ({names})")
+    if not IS_WINDOWS:
+        sys.exit(
+            "error: test-prebuilt runs Windows binaries; from here: "
+            f"{win_test_prebuilt_command(preset)}"
+        )
+    if why := build_tree_problem(preset, libuv):
+        sys.exit(f"error: {why}")
+    tree = build_tree_dir(preset)
+    tests = tree / "tests"
+    daemon = daemon_binary(preset)
+    limits = PREBUILT_STAGE_TIMEOUTS
+    stages: list[tuple[str, Callable[[], object]]] = [
+        # From their own directory, as ctest runs them.
+        (
+            "taz_tests",
+            lambda: run_bounded(
+                [tests / "taz_tests.exe"],
+                cwd=tests,
+                timeout=limits["taz_tests"],
+                strays=tree,
+            ),
+        ),
+        (
+            "format",
+            lambda: run_bounded(
+                [tests / "taz_test_format.exe"],
+                cwd=tests,
+                timeout=limits["format"],
+                strays=tree,
+            ),
+        ),
+        (
+            "test-py",
+            lambda: run_bounded(
+                [sys.executable, "-m", "pytest", f"--daemon={daemon}"],
+                timeout=limits["test-py"],
+                strays=tree,
+            ),
+        ),
+        ("test-py-system", lambda: cmd_test_py_system(daemon, timeout, [])),
+    ]
+    stock_results = LIBUV_TEST_TREE / preset / "stock" / "results.json"
+    for i, variant in enumerate(libuv):
+        # Stock is the arch's baseline, once it has run in this call.
+        baseline = stock_results if "stock" in libuv[:i] else None
+        stages.append(
+            (
+                f"libuv {variant}",
+                partial(
+                    cmd_libuv_test,
+                    variant,
+                    build_only=False,
+                    baseline=baseline,
+                    jobs=None,
+                    preset=preset,
+                ),
+            )
+        )
+    failed: list[str] = []
+    summary: list[str] = []
+    for name, action in stages:
+        print(f"test-prebuilt {preset}: {name} ...", flush=True)
+        start = time.monotonic()
+        passed = _stage_passed(action)
+        if not passed:
+            failed.append(name)
+        verdict = "pass" if passed else "FAIL"
+        seconds = time.monotonic() - start
+        summary.append(f"test-prebuilt {preset}: {name} {verdict} ({seconds:.0f}s)")
+        print(summary[-1], flush=True)
+    # The verdicts again, together, below the suites' own output.
+    print("\n".join(["", *summary]), flush=True)
+    if failed:
+        sys.exit(
+            f"error: test-prebuilt {preset}: {len(failed)} of {len(stages)} stages "
+            f"failed: {', '.join(failed)}"
+        )
+    print(f"test-prebuilt {preset}: all {len(stages)} stages passed")
+
+
+def parse_libuv_variants(values: Sequence[str]) -> list[str]:
+    """`--libuv`'s variants, comma- or space-separated, in the order given."""
+    names = [name for value in values for name in value.split(",") if name]
+    if not names or set(names) - set(LIBUV_TEST_VARIANT_NAMES):
+        sys.exit(
+            f"error: --libuv takes {', '.join(LIBUV_TEST_VARIANT_NAMES)} "
+            f"(comma-separated), not {' '.join(values)!r}"
+        )
+    return list(dict.fromkeys(names))
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="dev.py", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -4216,6 +4772,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--build-only", action="store_true")
     p.add_argument("--baseline", type=Path)
     p.add_argument("--jobs", type=int)
+    p.add_argument("--preset")
     p = sub.add_parser("libuv-imports")
     p.add_argument("variant")
     p = sub.add_parser("deps")
@@ -4223,6 +4780,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("lock-deps")
     p.add_argument("preset")
     p = sub.add_parser("configure")
+    p.add_argument("preset")
+    p = sub.add_parser("build")
     p.add_argument("preset")
     p = sub.add_parser("conan-cache-key")
     p.add_argument("preset")
@@ -4264,6 +4823,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     p = sub.add_parser("smoke-prebuilt")
     p.add_argument("preset")
+    p = sub.add_parser("test-prebuilt")
+    p.add_argument("preset")
+    p.add_argument("--libuv", nargs="+", default=list(TEST_PREBUILT_LIBUV_DEFAULT))
+    p.add_argument("--timeout", type=int, default=SYSTEM_LANE_TIMEOUT)
+    p = sub.add_parser("test-c-guard")
+    p.add_argument("preset")
     p = sub.add_parser("release-bundle")
     p.add_argument("preset")
     p = sub.add_parser("verify-release-bundle")
@@ -4298,6 +4863,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 build_only=args.build_only,
                 baseline=args.baseline,
                 jobs=args.jobs,
+                preset=args.preset,
             )
         case "libuv-imports":
             cmd_libuv_imports(args.variant)
@@ -4307,6 +4873,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_lock_deps(args.preset)
         case "configure":
             cmd_configure(args.preset)
+        case "build":
+            cmd_build(args.preset)
         case "conan-cache-key":
             cmd_conan_cache_key(args.preset)
         case "conan-cache-trim":
@@ -4339,6 +4907,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_clean()
         case "verify-static":
             cmd_verify_static(args.preset, smoke=not args.no_smoke)
+        case "test-prebuilt":
+            cmd_test_prebuilt(
+                args.preset,
+                libuv=parse_libuv_variants(args.libuv),
+                timeout=args.timeout,
+            )
+        case "test-c-guard":
+            cmd_test_c_guard(args.preset)
         case "smoke-prebuilt":
             cmd_smoke_prebuilt(args.preset)
         case "release-bundle":

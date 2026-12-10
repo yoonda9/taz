@@ -595,6 +595,32 @@ def _test_user() -> str:
     return _TEST_USER
 
 
+def _is_32bit_pe(path: Path) -> bool:
+    """True when ``path`` is a PE image for x86 (IMAGE_FILE_MACHINE_I386)."""
+    with path.open("rb") as f:
+        header = f.read(0x40)
+        f.seek(int.from_bytes(header[0x3C:0x40], "little"))
+        signature_and_machine = f.read(6)
+    return signature_and_machine[4:6] == b"\x4c\x01"
+
+
+def _system32_as_seen_by(binary: Path, relative: str) -> str:
+    """A file under System32 as a process built like ``binary`` sees it.
+
+    A 32-bit process on 64-bit Windows has System32 redirected to SysWOW64,
+    which holds no ``config\\SAM``. ``Sysnative`` reaches the real directory
+    from 32-bit code, so the i686 build's cmd and file probes use it. The
+    pytest process itself is 64-bit and always reads the real path.
+    """
+    # 64-bit Windows runs x86 code under WOW64 on x64 and on ARM64 hosts.
+    wow64_host = "PROCESSOR_ARCHITEW6432" in os.environ or (
+        os.environ.get("PROCESSOR_ARCHITECTURE") in ("AMD64", "ARM64")
+    )
+    if wow64_host and _is_32bit_pe(binary):
+        return os.path.expandvars(rf"%SystemRoot%\Sysnative\{relative}")
+    return os.path.expandvars(rf"%SystemRoot%\System32\{relative}")
+
+
 # A program the RUN_AS target can always execute: sys.executable may sit
 # under a home directory (e.g. a 0700 /home/<user>) the target cannot
 # traverse.
@@ -1350,16 +1376,17 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_run_as_still_allows_system_only_file_stat(
-        self, taz_client: TazClient
+        self, taz_client: TazClient, daemon_binary: Path
     ) -> None:
         target_user = _test_user()
-        sam = r"C:\Windows\System32\config\SAM"
         # The row's premise: SYSTEM can stat the file and the target cannot,
         # so a successful stat under RUN_AS can only mean the daemon kept its
         # own identity. cmd's `if exist` reads the file's attributes, as a
         # stat does; a changed ACL fails here instead of letting the row
         # pass for the wrong reason.
-        assert os.stat(sam).st_size >= 0  # pytest itself runs as SYSTEM
+        assert os.stat(r"C:\Windows\System32\config\SAM").st_size >= 0
+        # The daemon's own view of the file (see _system32_as_seen_by).
+        sam = _system32_as_seen_by(daemon_binary, r"config\SAM")
         probe = ["/c", f"if exist {sam} (exit 0) else (exit 3)"]
         assert taz_client.command.exec(_CMD, args=probe).exit_code == 0
         denied = taz_client.command.exec(_CMD, args=probe, as_user=target_user)
