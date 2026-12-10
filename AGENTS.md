@@ -107,13 +107,19 @@ out/libuv-test/stock/results.json`, a flake the baseline shares is
   Tests only the patched trees have (`taz_*`, under the legacy guard) are
   reported as `not in baseline`; they fail the run only if they fail.
   On Windows run `just win libuv-test` with the same variant (commit first:
-  `just win` pushes HEAD).
+  `just win` pushes HEAD). With `--preset <mingw preset>`, Linux cross-builds
+  the runner like that preset's libuv but with libuv's asserts on (as in the
+  MSVC runner's Debug build), stamps it with the commit like `just build`
+  (which must have built the preset from the same sources first, for its
+  toolchain file), and `test-prebuilt` (or `libuv-test --preset` there) runs
+  it on Windows, only if its stamp names HEAD. The MSVC and mingw forced runs
+  accept the same list.
 - **`just libuv-imports <variant>`** (Windows, after `just win libuv-test` with
   `--build-only`): reads libuv's static lib with `dumpbin`. The legacy and
   forced libs must import none of the post-XP functions in
-  `LIBUV_LEGACY_IMPORTS`, which the patches look up at runtime or replace at
-  compile time; stock must still import the native ones. The legacy and
-  forced libs must also name none of the 12 SRW-lock, condition-variable and
+  `LIBUV_LEGACY_IMPORTS` (`_snwprintf_s` included), which the patches look up at
+  runtime or replace at compile time; stock must still import the native ones.
+  The legacy and forced libs must also name none of the 12 SRW-lock, condition-variable and
   InitOnce functions (`LIBUV_LEGACY_SYNC_NAMES`) in their bytes, since the
   compile-time fallbacks replace them, and the stock lib must name all 12,
   which shows the byte scan works. On Linux, `just libuv-imports <mingw
@@ -127,11 +133,16 @@ preset>` judges that preset's Conan-built `libuv.a` the same way as a legacy
   and each its own Conan home (`conan-mingw-<arch>`), on x86_64 Linux only.
   Their package ids include the profile's flags and compiler paths, and `just
 configure` starts a tree's CMake cache over when Conan's generated toolchain
-  changes, so a profile edit reaches an existing build. Nothing on Linux runs
-  them: `just test-c` refuses, and `just win --with-build <preset>
-smoke-prebuilt <preset>` copies the preset's `tazd.exe` to the VM (only a
-  build of HEAD with `daemon/` committed) and checks its `--version` names
-  HEAD.
+  changes, so a profile edit reaches an existing build. Linux can't run them
+  (`just test-c` refuses before building): run `just build <preset>` and
+  `just libuv-test <variant> --preset <preset>` (each of `stock`, `legacy`,
+  `forced`), then `just win --with-build <preset> test-prebuilt <preset>
+--libuv stock,legacy,forced`; `just win --with-build <preset> smoke-prebuilt
+<preset>` only checks `tazd --version`. A successful build writes
+  `.taz-source` (`<sha> clean|dirty`) into the tree, and each runner its own;
+  `--with-build` copies only the runners the recipe uses, and only if every
+  stamp names HEAD with `daemon/` and `tools/dev.py` committed (a build the
+  sources changed under is stamped dirty).
 - **`linux-musl-release` is isolated from every other Linux preset**: a
   complete host profile (`daemon/profiles/linux-musl`, not composed after
   `default`) pointed at the Bootlin musl toolchain, and its own Conan home
@@ -156,6 +167,13 @@ smoke-prebuilt <preset>` copies the preset's `tazd.exe` to the VM (only a
 ## Testing matrix
 
 - `just test-c` — GoogleTest via ctest
+- `just test-prebuilt <preset>` — Windows only, no build: a cross-built mingw
+  tree's C tests, format conformance test, pytest, SYSTEM lane and libuv suite
+  (`--libuv stock,legacy,forced`, default `legacy`; `--timeout` for the SYSTEM
+  lane; the other stages have fixed limits, `PREBUILT_STAGE_TIMEOUTS`)
+- `just lint-formats` — part of `just lint`: every printf conversion in the
+  daemon must be one `daemon/tests/format_conformance.c` checks, and the
+  daemon calls no Microsoft-only or other unchecked printf function
 - `just test-py` — pytest (extra args forwarded); `--daemon PATH` for a binary
   inside the repo, `--daemon=PATH` or `TAZ_DAEMON=PATH` for one elsewhere
 - `just test-sanitizers` — ASan+UBSan, TSan (Linux); ASan (Windows)
@@ -204,6 +222,10 @@ if all of them pass does `just release-bundle` run and its result get uploaded
 as a workflow artifact
 (`taz-linux-x64` / `taz-windows-x64`) on every push — no GitHub Release is
 created.
+The mingw builds are a pair per arch: `windows-legacy-build` (Linux; also
+`just notices-check`) hands its test set to `windows-legacy-test`
+(`windows-2025`, `just test-prebuilt`), which uploads `taz-windows-x86` /
+`taz-windows-x64-legacy` only if every suite passed.
 
 ## Pinned versions
 
@@ -227,8 +249,10 @@ Every version is exact and bumped by hand (no update bot). Where each lives:
 A musl toolchain bump also updates `compiler.version` in all three
 `daemon/profiles/linux-musl{,-i686,-aarch64}` profiles and the musl section of
 `THIRD_PARTY_NOTICES`. An llvm-mingw bump also updates `compiler.version` in
-both `daemon/profiles/mingw-*` profiles (the LLVM major) and the Conan
-version if it rejects that compiler version.
+both `daemon/profiles/mingw-*` profiles (the LLVM major), the Conan version
+if it rejects that compiler version, and the mingw-w64 section of
+`THIRD_PARTY_NOTICES` (the toolchain's name and its
+`COPYING.MinGW-w64-runtime.txt`; `just notices-check` compares them exactly).
 
 Not pinned by the repo: runner images and their apt packages (Ubuntu 24.04,
 Windows Server 2025; compilers, clang, valgrind on Linux), the dependencies
