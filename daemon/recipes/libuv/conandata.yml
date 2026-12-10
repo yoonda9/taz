@@ -49,3 +49,6 @@ patches:
     - patch_file: patches/0015-win-TAZ-only-sync-tests-for-the-legacy-fallbacks.patch
       patch_description: "win: TAZ-only sync tests for the legacy fallbacks"
       patch_type: portability
+    - patch_file: patches/0016-win-_snwprintf-for-the-minidump-paths-under-the-lega.patch
+      patch_description: "win: _snwprintf for the minidump paths under the legacy option"
+      patch_type: portability

@@ -1914,6 +1914,8 @@ LIBUV_LEGACY_IMPORTS: frozenset[str] = frozenset(
         "InitOnceExecuteOnce",
         "K32GetProcessMemoryInfo",
         "K32GetModuleBaseNameW",
+        # msvcrt.dll: XP's does not export it.
+        "_snwprintf_s",
     }
 )
 # The SRW-lock, condition-variable and InitOnce functions. The legacy fallbacks
@@ -1944,6 +1946,7 @@ LIBUV_STOCK_MUST_IMPORT: frozenset[str] = frozenset(
         "GetTickCount64",
         "InitializeConditionVariable",
         "InitOnceExecuteOnce",
+        "_snwprintf_s",
     }
 )
 # Imports every libuv build has; their absence means the dump is not of a
@@ -1953,17 +1956,65 @@ LIBUV_ALWAYS_IMPORTED: frozenset[str] = frozenset({"CloseHandle", "CreateFileW"}
 _UNDEF_RE = re.compile(r"^\s*\S+\s+[0-9A-Fa-f]{8}\s+UNDEF\s.*\|\s*(.+?)\s*$", re.M)
 
 
-def libuv_lib_undefined(text: str) -> set[str]:
+# COFF `Machine` values of the arches libuv.lib is built for.
+_COFF_MACHINES = {0x014C: "i686", 0x8664: "x86_64"}
+
+
+def libuv_lib_machine(data: bytes) -> str:
+    """The arch (`i686` or `x86_64`) of a static lib's first COFF object.
+
+    An archive is `!<arch>\\n` and then members, each a 60-byte header (name in
+    bytes 0-16, decimal size in bytes 48-58) before a body padded to an even
+    length. The linker members `/` and `//` (and `/<...>/` tables) are not
+    objects; `/123` is an object whose long name lives in `//`. A body that
+    starts with machine 0 is an import record or an extended header, so the
+    next member is tried.
+    """
+    magic = b"!<arch>\n"
+    if not data.startswith(magic):
+        sys.exit("error: not a static lib (no archive magic)")
+    offset = len(magic)
+    while offset + 60 <= len(data):
+        name = data[offset : offset + 16].rstrip()
+        size = int(data[offset + 48 : offset + 58])
+        body = data[offset + 60 : offset + 60 + size]
+        offset += 60 + size + size % 2
+        if name in (b"/", b"//") or name.startswith(b"/<"):
+            continue
+        machine = int.from_bytes(body[:2], "little")
+        if machine == 0:
+            continue
+        if arch := _COFF_MACHINES.get(machine):
+            return arch
+        sys.exit(f"error: static lib object has machine {machine:#x}, not x86/x64")
+    sys.exit("error: static lib has no object member to read the machine from")
+
+
+# CRT calls the UCRT headers define inline, keyed by the function each one
+# leaves undefined in an MSVC object. The call's own name is defined there, so
+# it never shows up as undefined.
+_UCRT_INLINED = {"__stdio_common_vsnwprintf_s": "_snwprintf_s"}
+
+
+def libuv_lib_undefined(text: str, arch: str) -> set[str]:
     """Bare names of the undefined externals in `dumpbin /symbols` output.
 
-    `__imp_` (the import-table slot), a leading `_` and an x86 `@N` suffix are
-    stripped, so `__imp__Foo@8`, `__imp_Foo` and `Foo` all come out as `Foo`.
+    `__imp_` (the import-table slot) is stripped, then on i686 the C decoration
+    (one leading `_`, a stdcall `@N`): `__imp__Foo@8` (i686) and `__imp_Foo`
+    (x86_64) both come out as `Foo`. x64 names are not decorated, so a leading
+    `_` there is part of the name (`_snwprintf_s`). A name in `_UCRT_INLINED`
+    also counts as the call that was inlined into it.
     """
-    names: set[str] = set()
-    for raw in _UNDEF_RE.findall(text):
-        name = raw.removeprefix("__imp_").removeprefix("_")
-        names.add(re.sub(r"@\d+$", "", name))
-    return names
+    names = {_bare_symbol(raw, arch) for raw in _UNDEF_RE.findall(text)}
+    return names | {call for crt, call in _UCRT_INLINED.items() if crt in names}
+
+
+def _bare_symbol(symbol: str, arch: str) -> str:
+    """A COFF symbol without `__imp_` and, on i686, the C name decoration."""
+    name = symbol.removeprefix("__imp_")
+    if arch == "i686":
+        name = re.sub(r"@\d+$", "", name.removeprefix("_"))
+    return name
 
 
 def libuv_lib_names(data: bytes, names: Iterable[str]) -> set[str]:
@@ -2029,10 +2080,7 @@ def libuv_nm_imports(text: str, arch: str) -> set[str]:
         parts = line.split()
         if len(parts) != 2 or parts[0] != "U":
             continue  # an archive member's `name.obj:` header or a blank line
-        name = parts[1].removeprefix("__imp_")
-        if arch == "i686":
-            name = re.sub(r"@\d+$", "", name.removeprefix("_"))
-        names.add(name)
+        names.add(_bare_symbol(parts[1], arch))
     return names
 
 
@@ -2092,7 +2140,7 @@ def cmd_libuv_imports(variant: str) -> None:
             errors="replace",
             check=True,
         ).stdout
-        undefined = libuv_lib_undefined(dump)
+        undefined = libuv_lib_undefined(dump, libuv_lib_machine(lib.read_bytes()))
         kind = variant
     seen = sorted(undefined & LIBUV_LEGACY_IMPORTS)
     print(f"libuv-imports {variant}: inventory imports present: {seen or 'none'}")

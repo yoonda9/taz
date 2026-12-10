@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Yoon <5332544+yoonda9@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:58:06 +0000
+Subject: [PATCH] win: _snwprintf for the minidump paths under the legacy
+ option
+
+uv__kill builds the minidump folder and file names with _snwprintf_s,
+which XP's msvcrt.dll does not export. With the legacy option on, both
+sites call _snwprintf, bounded by the array's element count less one, and
+terminate the buffer explicitly. The upstream calls stay in the #else
+branch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HeCUyupCQavPdtz5zCgyZR
+---
+ src/win/process.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/src/win/process.c b/src/win/process.c
+index 282b2c2a08ef70e0104ad71694763b2ce231ff6b..b1a8edf0079dd01a5b7c3339bb586a8e09d4b24d 100644
+--- a/src/win/process.c
++++ b/src/win/process.c
+@@ -1278,11 +1278,21 @@ static int uv__kill(HANDLE process_handle, int signum) {
+                              NULL,
+                              &localappdata);
+ #endif
++#if TAZ_LEGACY_FALLBACKS
++        /* XP's msvcrt.dll has no _snwprintf_s. _snwprintf leaves a full buffer
++         * unterminated, hence the count - 1 and the explicit terminator. */
++        _snwprintf(dump_folder,
++                   ARRAY_SIZE(dump_folder) - 1,
++                   L"%ls\\CrashDumps",
++                   localappdata);
++        dump_folder[ARRAY_SIZE(dump_folder) - 1] = L'\0';
++#else
+         _snwprintf_s(dump_folder,
+                      sizeof(dump_folder),
+                      _TRUNCATE,
+                      L"%ls\\CrashDumps",
+                      localappdata);
++#endif
+         CoTaskMemFree(localappdata);
+       }
+       RegCloseKey(registry_key);
+@@ -1291,6 +1301,17 @@ static int uv__kill(HANDLE process_handle, int signum) {
+       CreateDirectoryW(dump_folder, NULL);
+ 
+       /* Construct dump filename from process name and PID. */
++#if TAZ_LEGACY_FALLBACKS
++      /* XP's msvcrt.dll has no _snwprintf_s. _snwprintf leaves a full buffer
++       * unterminated, hence the count - 1 and the explicit terminator. */
++      _snwprintf(dump_name,
++                 ARRAY_SIZE(dump_name) - 1,
++                 L"%ls\\%ls.%d.dmp",
++                 dump_folder,
++                 basename,
++                 pid);
++      dump_name[ARRAY_SIZE(dump_name) - 1] = L'\0';
++#else
+       _snwprintf_s(dump_name,
+                    sizeof(dump_name),
+                    _TRUNCATE,
+@@ -1298,6 +1319,7 @@ static int uv__kill(HANDLE process_handle, int signum) {
+                    dump_folder,
+                    basename,
+                    pid);
++#endif
+ 
+       hDumpFile = CreateFileW(dump_name,
+                               GENERIC_WRITE,

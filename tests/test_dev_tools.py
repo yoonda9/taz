@@ -3215,8 +3215,28 @@ COFF SYMBOL TABLE
 """
 
 
+def _undef_rows(*symbols: str) -> str:
+    return "".join(
+        f"00{i} 00000000 UNDEF  notype       External     | {symbol}\n"
+        for i, symbol in enumerate(symbols)
+    )
+
+
+def _coff_lib(machine: int, *, linker_members: bool = True) -> bytes:
+    """A static lib laid out like lib.exe's: the `/` and `//` members, then one
+    object whose COFF header starts with `machine`."""
+
+    def member(name: bytes, body: bytes) -> bytes:
+        header = name.ljust(16) + b" " * 32 + str(len(body)).encode().ljust(10)
+        return header + b"`\n" + body + b"\n" * (len(body) % 2)
+
+    special = member(b"/", b"\0" * 5) + member(b"//", b"x.obj\0")
+    obj = member(b"/0", machine.to_bytes(2, "little") + b"\0" * 18)
+    return b"!<arch>\n" + (special if linker_members else b"") + obj
+
+
 def test_libuv_lib_undefined_returns_bare_import_names() -> None:
-    assert dev.libuv_lib_undefined(LIBUV_DUMP) == {
+    assert dev.libuv_lib_undefined(LIBUV_DUMP, "i686") == {
         "GetTickCount64",
         "SystemFunction036",
         "Foo",
@@ -3225,7 +3245,70 @@ def test_libuv_lib_undefined_returns_bare_import_names() -> None:
 
 
 def test_libuv_lib_undefined_excludes_defined_symbols() -> None:
-    assert "uv_uptime" not in dev.libuv_lib_undefined(LIBUV_DUMP)
+    assert "uv_uptime" not in dev.libuv_lib_undefined(LIBUV_DUMP, "i686")
+
+
+@pytest.mark.parametrize(
+    ("arch", "symbols"),
+    [
+        (
+            "i686",
+            ("__imp___snwprintf_s", "__imp__CloseHandle@4", "_memcpy"),
+        ),
+        ("x86_64", ("__imp__snwprintf_s", "__imp_CloseHandle", "memcpy")),
+    ],
+)
+def test_libuv_lib_undefined_strips_only_the_arch_decoration(
+    arch: str, symbols: tuple[str, ...]
+) -> None:
+    assert dev.libuv_lib_undefined(_undef_rows(*symbols), arch) == {
+        "_snwprintf_s",
+        "CloseHandle",
+        "memcpy",
+    }
+
+
+@pytest.mark.parametrize(
+    ("arch", "symbol"),
+    [
+        ("i686", "__imp____stdio_common_vsnwprintf_s"),
+        ("x86_64", "__imp___stdio_common_vsnwprintf_s"),
+    ],
+)
+def test_libuv_lib_undefined_names_the_call_the_ucrt_headers_inline(
+    arch: str, symbol: str
+) -> None:
+    # MSVC defines _snwprintf_s in the object that calls it; only the UCRT
+    # function behind it is left undefined.
+    assert "_snwprintf_s" in dev.libuv_lib_undefined(_undef_rows(symbol), arch)
+
+
+@pytest.mark.parametrize(("machine", "arch"), [(0x14C, "i686"), (0x8664, "x86_64")])
+@pytest.mark.parametrize("linker_members", [True, False])
+def test_libuv_lib_machine_reads_the_first_object(
+    machine: int, arch: str, linker_members: bool
+) -> None:
+    lib = _coff_lib(machine, linker_members=linker_members)
+    assert dev.libuv_lib_machine(lib) == arch
+
+
+def test_libuv_lib_machine_skips_an_import_header_member() -> None:
+    # Machine 0 starts a short import record, which names no object code.
+    lib = _coff_lib(0, linker_members=False) + _coff_lib(0x8664)[8:]
+    assert dev.libuv_lib_machine(lib) == "x86_64"
+
+
+@pytest.mark.parametrize(
+    ("data", "why"),
+    [
+        (_coff_lib(0xAA64), "machine 0xaa64"),
+        (b"!<arch>\n", "no object member"),
+        (b"MZ not an archive", "not a static lib"),
+    ],
+)
+def test_libuv_lib_machine_rejects_what_it_cannot_judge(data: bytes, why: str) -> None:
+    with pytest.raises(SystemExit, match=why):
+        dev.libuv_lib_machine(data)
 
 
 ALWAYS = set(dev.LIBUV_ALWAYS_IMPORTED)
@@ -3242,6 +3325,7 @@ def test_judge_libuv_imports_stock_needs_the_modern_imports() -> None:
         "stock lib does not import GetQueuedCompletionStatusEx",
         "stock lib does not import InitOnceExecuteOnce",
         "stock lib does not import InitializeConditionVariable",
+        "stock lib does not import _snwprintf_s",
     ]
 
 
@@ -3257,7 +3341,7 @@ def test_judge_libuv_imports_legacy_rejects_inventory_imports(variant: str) -> N
 def test_judge_libuv_imports_refuses_a_dump_with_nothing_to_judge(
     variant: str,
 ) -> None:
-    for undefined in (set(), {"CloseHandle"}, dev.libuv_lib_undefined("")):
+    for undefined in (set(), {"CloseHandle"}, dev.libuv_lib_undefined("", "x86_64")):
         (error,) = dev.judge_libuv_imports(variant, undefined)
         assert "CreateFileW" in error and "not a libuv static lib" in error
 
@@ -3269,6 +3353,14 @@ def test_legacy_import_names_cover_the_inventory() -> None:
         "InitOnceExecuteOnce",
     } <= dev.LIBUV_LEGACY_IMPORTS
     assert dev.LIBUV_STOCK_MUST_IMPORT <= dev.LIBUV_LEGACY_IMPORTS
+
+
+def test_snwprintf_s_is_a_stock_import_the_legacy_libs_drop() -> None:
+    # XP's msvcrt.dll does not export it.
+    assert "_snwprintf_s" in dev.LIBUV_STOCK_MUST_IMPORT
+    assert dev.judge_libuv_imports("legacy", ALWAYS | {"_snwprintf_s"}) == [
+        "legacy lib still imports _snwprintf_s"
+    ]
 
 
 def test_libuv_lib_names_finds_names_embedded_in_bytes() -> None:
@@ -3331,7 +3423,7 @@ def test_libuv_imports_reports_sync_names_found_in_a_legacy_lib(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     lib = libuv_lib_on_windows("legacy")
-    lib.write_bytes(b"!<arch>\n\x00WakeConditionVariable\x00")
+    lib.write_bytes(_coff_lib(0x8664) + b"\x00WakeConditionVariable\x00")
     _fake_dumpbin(
         monkeypatch,
         "".join(
@@ -3353,7 +3445,7 @@ def test_libuv_imports_stock_lists_the_sync_names_it_imports(
 ) -> None:
     lib = libuv_lib_on_windows("stock")
     lib.write_bytes(
-        b"!<arch>\n"
+        _coff_lib(0x8664)
         + b"\x00".join(n.encode() for n in sorted(dev.LIBUV_LEGACY_SYNC_NAMES))
     )
     _fake_dumpbin(
@@ -3374,7 +3466,7 @@ def test_libuv_imports_fails_a_stock_lib_the_scan_finds_no_sync_names_in(
     libuv_lib_on_windows: Callable[[str], Path],
 ) -> None:
     lib = libuv_lib_on_windows("stock")
-    lib.write_bytes(b"!<arch>\n\x00junk\x00")
+    lib.write_bytes(_coff_lib(0x8664) + b"\x00junk\x00")
     _fake_dumpbin(
         monkeypatch,
         "".join(
@@ -3412,7 +3504,7 @@ def libuv_lib_on_windows(
     def make(variant: str) -> Path:
         lib = tmp_path / variant / "build" / "libuv.lib"
         lib.parent.mkdir(parents=True, exist_ok=True)
-        lib.write_bytes(b"!<arch>\n")
+        lib.write_bytes(_coff_lib(0x8664))
         return lib
 
     monkeypatch.setattr(dev, "IS_WINDOWS", True)
@@ -3439,7 +3531,7 @@ def test_libuv_imports_passes_a_stock_lib_with_the_modern_imports(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     lib = libuv_lib_on_windows("stock")
-    lib.write_bytes(b"!<arch>\n" + "\0".join(sorted(SYNC_NAMES)).encode())
+    lib.write_bytes(_coff_lib(0x8664) + "\0".join(sorted(SYNC_NAMES)).encode())
     dump = "".join(
         f"00{i} 00000000 UNDEF  notype       External     | __imp_{name}\n"
         for i, name in enumerate(sorted(dev.LIBUV_STOCK_MUST_IMPORT | ALWAYS))
@@ -3448,6 +3540,24 @@ def test_libuv_imports_passes_a_stock_lib_with_the_modern_imports(
     dev.cmd_libuv_imports("stock")
     assert commands == [["dumpbin", "/symbols", str(lib)]]
     assert "libuv-imports stock: pass" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("machine", "symbol"),
+    [(0x14C, "__imp___snwprintf_s"), (0x8664, "__imp__snwprintf_s")],
+)
+def test_libuv_imports_decodes_names_by_the_libs_machine(
+    monkeypatch: pytest.MonkeyPatch,
+    libuv_lib_on_windows: Callable[[str], Path],
+    machine: int,
+    symbol: str,
+) -> None:
+    libuv_lib_on_windows("legacy").write_bytes(_coff_lib(machine))
+    prefix = "__imp__" if machine == 0x14C else "__imp_"
+    always = (f"{prefix}{name}" for name in sorted(ALWAYS))
+    _fake_dumpbin(monkeypatch, _undef_rows(*always, symbol))
+    with pytest.raises(SystemExit, match="legacy lib still imports _snwprintf_s"):
+        dev.cmd_libuv_imports("legacy")
 
 
 def test_libuv_imports_fails_a_legacy_lib_that_still_imports_post_xp(
