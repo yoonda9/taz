@@ -25,6 +25,12 @@ target_link_libraries(taz_test_treeparent PRIVATE taz_warnings libuv::uv_a)
 add_executable(taz_test_exiter exiter.c)
 target_link_libraries(taz_test_exiter PRIVATE taz_warnings)
 
+# The printf conversions the daemon uses, checked against the C99 results.
+# Plain C, so it formats through the same CRT configuration as the daemon.
+add_executable(taz_test_format format_conformance.c)
+target_link_libraries(taz_test_format PRIVATE taz_warnings)
+add_test(NAME taz_format_conformance COMMAND taz_test_format)
+
 add_executable(
     taz_tests
     helpers.cpp

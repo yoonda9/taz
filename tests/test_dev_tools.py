@@ -3962,3 +3962,402 @@ def test_justfile_smoke_prebuilt_has_no_build_dependency() -> None:
     planned = _just_dry_run("smoke-prebuilt", "mingw-i686-release").strip()
     assert planned.endswith("dev.py smoke-prebuilt mingw-i686-release")
     assert "configure" not in planned and "conan" not in planned
+
+
+# --- check-formats (the printf conversion lint) ------------------------------
+
+_COVERAGE_C = r"""
+static void check_narrow(const char *format, int written, const char *got,
+                         const char *expected);
+static void check(void)
+{
+    n = snprintf(got, sizeof(got), "%d %s %08lX %zu", 1, "a", 2UL, n);
+    check_narrow("%d %s %08lX %zu", n, got, "1 a 00000002 7");
+    n = swprintf(got, BUF_CHARS, L"%lu %ls", 1UL, L"b");
+    check_wide("%lu %ls", n, got, L"1 b");
+    (void)fprintf(stderr, "diagnostic %x\n", 1U);
+}
+"""
+
+
+def _format_problems(
+    tmp_path: Path, source: str, header: str = "", coverage: str = _COVERAGE_C
+) -> list[str]:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.c").write_text(source, encoding="utf-8")
+    if header:
+        (src / "a.h").write_text(header, encoding="utf-8")
+    conformance = tmp_path / "format_conformance.c"
+    conformance.write_text(coverage, encoding="utf-8")
+    problems: list[str] = dev.format_problems([src], conformance)
+    return problems
+
+
+@pytest.mark.parametrize(
+    ("fmt", "keys"),
+    [
+        ("plain", []),
+        ("100%% %d", ["d"]),
+        ("%-+ #012.5lld|%llu", ["lld", "llu"]),
+        ("%*d %.*s %-*.*zu", ["d", "s", "zu"]),
+        ("%.64s%04o%08lX", ["s", "o", "lX"]),
+        ("%hhu %hd %jd %td %Lf", ["hhu", "hd", "jd", "td", "Lf"]),
+        ("%I64d %I32u %Iu %ws", ["I64d", "I32u", "Iu", "ws"]),
+    ],
+)
+def test_format_conversions_are_keyed_on_length_and_conversion(
+    fmt: str, keys: list[str]
+) -> None:
+    assert [c.key for c in dev.printf_conversions(fmt)] == keys
+
+
+def test_format_lint_passes_covered_conversions(tmp_path: Path) -> None:
+    source = r"""
+    void f(void) {
+        (void)snprintf(b, sizeof(b), "%s=%d %%", k, v);
+        (void)swprintf(w, 8, L"%ls\\%lu", d, u);
+        (void)fprintf(stderr, "%5.1s\n", s);
+    }
+    """
+    assert _format_problems(tmp_path, source) == []
+
+
+def test_format_lint_names_the_file_line_and_uncovered_conversion(
+    tmp_path: Path,
+) -> None:
+    source = 'void f(void)\n{\n    snprintf(b, n, "%d %-4jd", 1, j);\n}\n'
+    (problem,) = _format_problems(tmp_path, source)
+    assert problem.startswith(f"{tmp_path / 'src' / 'a.c'}:3: %-4jd not covered by ")
+    assert problem.endswith("format_conformance.c")
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        'printf("%x", v)',
+        'fprintf(f, "%x", v)',
+        'sprintf(b, "%x", v)',
+        'snprintf(b, n, "%x", v)',
+        'vsnprintf(b, n, "%x", ap)',
+        'swprintf(b, n, L"%x", v)',
+        'vsprintf(b, "%x", ap)',
+        'vfwprintf(f, L"%x", ap)',
+        'taz_log(TAZ_LOG_INFO, "%x", v)',
+    ],
+)
+def test_format_lint_reads_the_format_argument_of_every_printf_function(
+    tmp_path: Path, call: str
+) -> None:
+    (problem,) = _format_problems(tmp_path, f"void f(void) {{ {call}; }}\n")
+    assert "%x not covered" in problem
+
+
+def test_format_lint_counts_narrow_and_wide_coverage_separately(
+    tmp_path: Path,
+) -> None:
+    source = 'void f(void) {\n snprintf(b, n, "%ls", w);\n'
+    source += ' swprintf(w, n, L"%d", 1);\n}\n'
+    problems = _format_problems(tmp_path, source)
+    assert [p.split(": ", 1)[1].split(" not ")[0] for p in problems] == ["%ls", "%d"]
+
+
+def test_format_lint_takes_coverage_only_from_snprintf_and_swprintf(
+    tmp_path: Path,
+) -> None:
+    # %x appears in the coverage file's fprintf diagnostic, which checks nothing.
+    (problem,) = _format_problems(tmp_path, 'void f(void) { printf("%x", 1); }')
+    assert "%x not covered" in problem
+
+
+@pytest.mark.parametrize("fmt", ["%1$d", "%*1$d", "%.*2$s"])
+def test_format_lint_rejects_positional_arguments(tmp_path: Path, fmt: str) -> None:
+    (problem,) = _format_problems(tmp_path, f'void f(void) {{ printf("{fmt}", 1); }}')
+    assert "positional" in problem and fmt in problem
+
+
+@pytest.mark.parametrize("fmt", ["%s", "%c", "%-8s", "%.*s"])
+def test_format_lint_rejects_a_bare_s_or_c_in_a_wide_format(
+    tmp_path: Path, fmt: str
+) -> None:
+    source = f'void f(void) {{ swprintf(w, n, L"{fmt}", x); }}'
+    (problem,) = _format_problems(tmp_path, source)
+    assert fmt in problem and "wide format" in problem
+
+
+@pytest.mark.parametrize("fmt", ["50%", "% ", "%y"])
+def test_format_lint_rejects_a_malformed_conversion(tmp_path: Path, fmt: str) -> None:
+    (problem,) = _format_problems(tmp_path, f'void f(void) {{ printf("{fmt}"); }}')
+    assert "malformed" in problem
+
+
+def test_format_lint_joins_adjacent_literals_and_reports_their_line(
+    tmp_path: Path,
+) -> None:
+    source = 'void f(void) {\n printf("%d "\n        "%l"\n        "d %x", 1);\n}\n'
+    problems = _format_problems(tmp_path, source)
+    assert [p.split("a.c:")[1].split(" not ")[0] for p in problems] == [
+        "3: %ld",
+        "4: %x",
+    ]
+
+
+def test_format_lint_ignores_comments_and_other_strings(tmp_path: Path) -> None:
+    source = r"""
+    // printf("%x", 1);
+    /* snprintf(b, n, "%x", 1); */
+    const char *s = "printf(\"%x\")";
+    const char q = '"';
+    void f(void) { snprintf(b, n, "%s", "%x"); puts("%x"); }
+    """
+    assert _format_problems(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    "call", ["printf(fmt)", "snprintf(b, n, ok ? a : b, 1)", 'printf("%" PRIu64, v)']
+)
+def test_format_lint_rejects_a_format_it_cannot_read(tmp_path: Path, call: str) -> None:
+    (problem,) = _format_problems(tmp_path, f"void f(void) {{ {call}; }}")
+    assert "not a string literal" in problem
+
+
+def test_format_lint_allows_a_v_function_to_forward_its_format(tmp_path: Path) -> None:
+    source = (
+        "void f(int level, TAZ_LOG_FORMAT_STRING const char *fmt, ...)\n"
+        "{ vsnprintf(b, sizeof(b), fmt, args); }"
+    )
+    assert _format_problems(tmp_path, source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # A wrapper the lint does not know: its callers' formats go unchecked.
+        "void die(const char *fmt, ...) { vfprintf(stderr, fmt, args); }",
+        # Annotated, but what it forwards is not that parameter.
+        "void f(TAZ_LOG_FORMAT_STRING const char *fmt, ...)"
+        " { vsnprintf(b, n, other, args); }",
+        # Outside any function body.
+        "int x = vsnprintf(b, n, fmt, args);",
+    ],
+)
+def test_format_lint_rejects_a_v_function_forwarding_an_unchecked_format(
+    tmp_path: Path, source: str
+) -> None:
+    (problem,) = _format_problems(tmp_path, source)
+    assert "forwards a format that is not its function's" in problem
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        '_snprintf(b, n, "%d", 1)',
+        '_snwprintf(w, n, L"%d", 1)',
+        '_snwprintf_s(w, n, _TRUNCATE, L"%d", 1)',
+        'sprintf_s(b, n, "%d", 1)',
+        'swprintf_s(w, n, L"%s", s)',
+        'wsprintfW(w, L"%d", 1)',
+        'asprintf(&b, "%d", 1)',
+        "_vscprintf(fmt, a)",
+        'StringCchVPrintfW(w, n, L"%d", a)',
+        'StringCbPrintf(b, n, TEXT("%d"), 1)',
+        '_snprintf_l(b, 10, "%zu", loc, x)',
+        'fprintf_s(stderr, "%zu", x)',
+        'wsprintf(b, L"%zu", x)',
+        '_stprintf(b, TEXT("%d"), 1)',
+        '__mingw_snprintf(b, n, "%d", 1)',
+    ],
+)
+def test_format_lint_refuses_printf_functions_it_does_not_check(
+    tmp_path: Path, call: str
+) -> None:
+    (problem,) = _format_problems(tmp_path, f"void f(void) {{ {call}; }}")
+    assert f"{call.split('(')[0]} is not checked here" in problem
+
+
+@pytest.mark.parametrize("call", ['sscanf(s, "%zu", &n)', 'swscanf(w, L"%lld", &n)'])
+def test_format_lint_refuses_scanf(tmp_path: Path, call: str) -> None:
+    (problem,) = _format_problems(tmp_path, f"void f(void) {{ {call}; }}")
+    assert problem.endswith(
+        f"{call.split('(')[0]} is not checked here (parse without scanf)"
+    )
+
+
+def test_format_lint_lets_the_log_macro_name_printf(tmp_path: Path) -> None:
+    header = "#define TAZ_LOG_PRINTF(a, b)\nvoid f(void) TAZ_LOG_PRINTF(1, 2);\n"
+    assert _format_problems(tmp_path, "void g(void) {}\n", header) == []
+
+
+def test_format_lint_refuses_a_printf_name_used_other_than_in_a_call(
+    tmp_path: Path,
+) -> None:
+    source = '#define SNP snprintf\nvoid f(void) { SNP(b, n, "%jd", j); }\n'
+    (problem,) = _format_problems(tmp_path, source)
+    assert problem.endswith(
+        "a.c:1: snprintf used other than in a call hides its calls' formats"
+    )
+
+
+def test_format_lint_lets_the_format_attribute_name_printf(tmp_path: Path) -> None:
+    header = (
+        "#define TAZ_LOG_PRINTF(a, b) __attribute__((format(printf, a, b)))\n"
+        "#define OTHER(a, b) __attribute__((__format__(printf, a, b)))\n"
+    )
+    assert _format_problems(tmp_path, "void f(void) {}\n", header) == []
+
+
+@pytest.mark.parametrize("literal", [r"\x25jd", r"\045jd", r"\45jd", r"\u0025jd"])
+def test_format_lint_reads_escapes_as_the_characters_they_are(
+    tmp_path: Path, literal: str
+) -> None:
+    (problem,) = _format_problems(
+        tmp_path, f'void f(void) {{ printf("{literal}", 1); }}'
+    )
+    assert "%jd not covered" in problem
+
+
+def test_format_lint_rejects_the_thousands_flag(tmp_path: Path) -> None:
+    (problem,) = _format_problems(tmp_path, 'void f(void) { printf("%\'d", 1); }')
+    assert "the ' flag in %'d" in problem
+
+
+def test_format_lint_takes_a_concatenation_with_any_wide_piece_as_wide(
+    tmp_path: Path,
+) -> None:
+    source = 'void f(void) { swprintf(w, n, "x" L"%s", s); }'
+    (problem,) = _format_problems(tmp_path, source)
+    assert "%s in a wide format" in problem
+
+
+@pytest.mark.parametrize(
+    ("coverage", "why"),
+    [
+        # Output never compared.
+        ('void c(void) { n = snprintf(g, s, "%jd", j); }', "not followed by"),
+        # Compared with another format's check.
+        (
+            'void c(void) { n = snprintf(g, s, "%jd", j);'
+            ' check_narrow("%d", n, g, "1"); }',
+            "not followed by",
+        ),
+        # A wide call checked as narrow.
+        (
+            'void c(void) { n = swprintf(g, s, L"%jd", j);'
+            ' check_narrow("%jd", n, g, "1"); }',
+            "not followed by",
+        ),
+    ],
+)
+def test_format_lint_counts_only_checked_conformance_calls(
+    tmp_path: Path, coverage: str, why: str
+) -> None:
+    source = 'void f(void) { printf("%jd", j); }'
+    problems = _format_problems(tmp_path, source, coverage=coverage)
+    assert any(why in p and "format_conformance.c" in p for p in problems)
+    assert any("a.c:1: %jd not covered" in p for p in problems)
+
+
+_CHECKED_JD = 'n = snprintf(g, s, "%jd", j); check_narrow("%jd", n, g, "1");'
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    [
+        f"#if 0\nvoid c(void) {{ {_CHECKED_JD} }}\n#endif\n",
+        f"#if (0)\nvoid c(void) {{ {_CHECKED_JD} }}\n#endif\n",
+        f"void c(void) {{\n#ifdef NEVER_DEFINED\n{_CHECKED_JD}\n#endif\n}}\n",
+        f"void c(void) {{\n#ifndef _WIN32\n{_CHECKED_JD}\n#endif\n}}\n",
+        f"void c(void) {{\n#if 1\n#elif 0\n{_CHECKED_JD}\n#endif\n}}\n",
+        f"void c(void) {{ if (0) {{ {_CHECKED_JD} }} }}",
+        f"void c(void) {{ while (x) {{ {_CHECKED_JD} }} }}",
+        f"void c(void) {{ {{ {_CHECKED_JD} }} }}",
+        # The call runs, but its check may not.
+        'void c(void) { n = snprintf(g, s, "%jd", j);'
+        ' if (0) check_narrow("%jd", n, g, "1"); }',
+        'void c(void) { if (0) n = snprintf(g, s, "%jd", j);'
+        ' check_narrow("%jd", n, g, "1"); }',
+        'void c(void) { for (i = 0; i < 0; i++) n = snprintf(g, s, "%jd", j);'
+        ' check_narrow("%jd", n, g, "1"); }',
+        f"{_CHECKED_JD}",  # outside any function
+        # printf stops at the NUL.
+        'void c(void) { n = snprintf(g, s, "%d\\0%jd", 1, j);'
+        ' check_narrow("%d\\0%jd", n, g, "1"); }',
+    ],
+)
+def test_format_lint_counts_no_conformance_call_that_might_not_run(
+    tmp_path: Path, coverage: str
+) -> None:
+    source = 'void f(void) { printf("%jd", j); }'
+    problems = _format_problems(tmp_path, source, coverage=coverage)
+    assert any("a.c:1: %jd not covered" in p for p in problems)
+
+
+@pytest.mark.parametrize(
+    "coverage",
+    [
+        f"void c(void) {{ {_CHECKED_JD} }}",
+        # A conditional elsewhere in the body changes nothing.
+        f"void c(void) {{\n#if X\nint y;\n#endif\n{_CHECKED_JD}\n}}\n",
+        f"void c(void) {{ if (x) y(); {_CHECKED_JD} }}",
+        f"void c(void) {{ (void)0; {_CHECKED_JD} }}",
+        f"#define M(a) \\\n  (a)\nvoid c(void) {{ {_CHECKED_JD} }}",
+    ],
+)
+def test_format_lint_counts_a_conformance_call_that_always_runs(
+    tmp_path: Path, coverage: str
+) -> None:
+    source = 'void f(void) { printf("%jd", j); }'
+    assert _format_problems(tmp_path, source, coverage=coverage) == []
+
+
+def test_format_lint_reads_a_format_only_up_to_its_nul(tmp_path: Path) -> None:
+    source = 'void f(void) { printf("%d\\0%jd", 1, j); }'
+    coverage = (
+        'void c(void) { n = snprintf(g, s, "%d", 1); check_narrow("%d", n, g, "1"); }'
+    )
+    assert _format_problems(tmp_path, source, coverage=coverage) == []
+
+
+def test_format_lint_counts_a_checked_conformance_call(tmp_path: Path) -> None:
+    coverage = (
+        'void c(void) { n = swprintf(g, s, L"%jd", j); check_wide("%jd", n, g, L"1"); }'
+    )
+    source = 'void f(void) { swprintf(w, n, L"%jd", j); }'
+    assert _format_problems(tmp_path, source, coverage=coverage) == []
+
+
+def test_format_lint_follows_functions_annotated_as_taking_a_format(
+    tmp_path: Path,
+) -> None:
+    header = (
+        "void report(int code, TAZ_LOG_FORMAT_STRING const char *fmt,\n"
+        "            ...) TAZ_LOG_PRINTF(2, 3);\n"
+    )
+    source = (
+        "void report(int code, TAZ_LOG_FORMAT_STRING const char *fmt, ...) {}\n"
+        'void f(void) { report(1, "%x", 2); }\n'
+    )
+    (problem,) = _format_problems(tmp_path, source, header)
+    assert "a.c:2: %x not covered" in problem
+
+
+def test_format_lint_passes_on_the_daemon_sources(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    dev.main(["check-formats"])
+    assert "check-formats: pass" in capsys.readouterr().out
+
+
+def test_cmd_check_formats_exits_nonzero_listing_every_problem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(dev, "format_problems", lambda *_: ["a.c:1: x", "b.c:2: y"])
+    with pytest.raises(SystemExit) as exit_info:
+        dev.cmd_check_formats()
+    assert exit_info.value.code not in (0, None)
+    assert "a.c:1: x\nb.c:2: y\n" in capsys.readouterr().out
+
+
+def test_just_lint_runs_the_format_lint() -> None:
+    planned = _just_dry_run("lint")
+    assert "dev.py check-formats" in planned

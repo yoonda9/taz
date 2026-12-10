@@ -21,6 +21,13 @@
  * _TIME_BITS=64, as the mingw profiles do; MSVC's time_t is 64-bit already. */
 _Static_assert(sizeof(time_t) == 8U, "time_t must be 64-bit on Windows");
 
+/* msvcrt.dll's own printf is not C99's, so a mingw build must format through
+ * mingw-w64's. Its headers turn that on by default for C99 and later, and the
+ * mingw profiles' C flags pin it; this catches a build that turns it off. */
+#if defined(__MINGW32__) && __USE_MINGW_ANSI_STDIO != 1
+#error "tazd's mingw build needs __USE_MINGW_ANSI_STDIO=1 (see the profiles)"
+#endif
+
 /* Note: Windows API typedefs (PROCESS_BASIC_INFORMATION,
  * UNICODE_STRING, PFN_NTQUERYINFORMATIONPROCESS) use their standard Windows
  * names intentionally to match the native API conventions and improve code

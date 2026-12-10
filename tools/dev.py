@@ -35,6 +35,9 @@ Subcommands:
     clang-format [--check]
     clang-tidy --build-dir DIR
     cppcheck
+    check-formats        fail on a printf conversion in the daemon's sources that
+                         daemon/tests/format_conformance.c does not check, on a
+                         positional argument and on a bare %s/%c in a wide format
     cmake-format [--check]
     proto-breaking       buf breaking against main (skips if main has no schemas)
     valgrind --build-dir DIR   run the C unit tests under Valgrind memcheck
@@ -102,6 +105,7 @@ DAEMON_C_DIRS = (ROOT / "daemon" / "src", ROOT / "daemon" / "include")
 # They are formatted with clang-format but excluded from clang-tidy.
 DAEMON_FUZZ_DIRS = (ROOT / "daemon" / "fuzz",)
 DAEMON_CXX_DIRS = (ROOT / "daemon" / "tests",)
+FORMAT_CONFORMANCE_TEST = ROOT / "daemon" / "tests" / "format_conformance.c"
 CMAKE_FILES = (
     ROOT / "daemon" / "CMakeLists.txt",
     ROOT / "daemon" / "tests" / "CMakeLists.txt",
@@ -3232,6 +3236,499 @@ def nss_calls(dirs: Iterable[Path]) -> list[str]:
     return hits
 
 
+# printf-family functions, by the position of their format argument. The
+# daemon's own wrappers are found by their TAZ_LOG_FORMAT_STRING annotation.
+_PRINTF_FORMAT_ARG = {
+    "printf": 0,
+    "wprintf": 0,
+    "vprintf": 0,
+    "vwprintf": 0,
+    "fprintf": 1,
+    "fwprintf": 1,
+    "vfprintf": 1,
+    "vfwprintf": 1,
+    "sprintf": 1,
+    "vsprintf": 1,
+    "snprintf": 2,
+    "vsnprintf": 2,
+    "swprintf": 2,
+    "vswprintf": 2,
+    "taz_log": 1,
+}
+# Any other name with printf or scanf in it (or a StringCch/StringCb one) is
+# refused: under mingw the Microsoft ones (_snprintf, the *_s and *_l forms,
+# wsprintf, StringCchPrintf...) go to msvcrt.dll's own printf even with
+# __USE_MINGW_ANSI_STDIO (only the standard names are redirected), so the
+# conformance test, which calls snprintf and swprintf, vouches for none of
+# them; scanf reads its conversions as that printf writes them; the rest are
+# not in every C runtime the daemon targets.
+_FORMATTING_NAME_RE = re.compile(r"printf|scanf|^StringC[cb]")
+_FORMAT_ANNOTATION = "TAZ_LOG_FORMAT_STRING"
+# The conformance test's calls, and the checks that compare each one's output
+# with C99's; only a call followed by its check counts as covered.
+_CONFORMANCE_CHECKS = {"snprintf": "check_narrow", "swprintf": "check_wide"}
+
+_C_TOKEN_RE = re.compile(
+    r"""(?P<comment>//[^\n]*|/\*.*?\*/)
+    |(?P<string>(?:u8|\b[LuU])?"(?:\\.|[^"\\\n])*")
+    |(?P<char>'(?:\\.|[^'\\\n])*')
+    |(?P<word>\w+)
+    |(?P<punct>[^\w\s])""",
+    re.VERBOSE | re.DOTALL,
+)
+_CONVERSION_RE = re.compile(
+    r"""%(?:%|
+    (?P<position>\d+\$)?(?P<flags>[-+\ \#0']*)
+    (?:\*(?P<width_position>\d+\$)?|\d+)?
+    (?:\.(?:\*(?P<precision_position>\d+\$)?|\d*))?
+    (?P<length>hh|h|ll|l|j|z|t|L|I64|I32|I|w)?
+    (?P<conversion>[diouxXeEfFgGaAcspnCSZ])?)""",
+    re.VERBOSE,
+)
+
+
+class CToken(NamedTuple):
+    kind: str
+    text: str
+    line: int
+
+
+class Conversion(NamedTuple):
+    offset: int
+    text: str
+    key: str  # length modifier + conversion; empty if malformed
+    positional: bool
+    flags: str
+
+
+class FormatCall(NamedTuple):
+    name: str
+    line: int
+    literals: tuple[CToken, ...]  # empty if the format is not a string literal
+    argument: tuple[CToken, ...]  # the format argument as written
+    position: int  # index of the name among the file's tokens
+
+
+def c_tokens(text: str) -> list[CToken]:
+    """C source as tokens, comments dropped and string literals kept whole."""
+    tokens: list[CToken] = []
+    line, counted = 1, 0
+    for match in _C_TOKEN_RE.finditer(text):
+        line += text.count("\n", counted, match.start())
+        counted = match.start()
+        kind = match.lastgroup
+        if kind is not None and kind != "comment":
+            tokens.append(CToken(kind, match.group(), line))
+    return tokens
+
+
+def _call_arguments(tokens: Sequence[CToken], opening: int) -> list[list[CToken]]:
+    """The arguments of the call whose `(` is tokens[opening]."""
+    arguments: list[list[CToken]] = [[]]
+    depth = 0
+    for token in tokens[opening:]:
+        if token.text in ("(", "[", "{"):
+            depth += 1
+            if depth == 1:
+                continue
+        elif token.text in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                break
+        elif token.text == "," and depth == 1:
+            arguments.append([])
+            continue
+        arguments[-1].append(token)
+    return arguments
+
+
+def _indexed_calls(
+    tokens: Sequence[CToken],
+) -> Iterable[tuple[int, CToken, list[list[CToken]]]]:
+    """Every `name(...)` in tokens with its index, declarations included."""
+    for i, token in enumerate(tokens[:-1]):
+        if token.kind == "word" and tokens[i + 1].text == "(":
+            yield i, token, _call_arguments(tokens, i + 1)
+
+
+def _calls(tokens: Sequence[CToken]) -> Iterable[tuple[CToken, list[list[CToken]]]]:
+    """Every `name(...)` in tokens, declarations included."""
+    for _, token, arguments in _indexed_calls(tokens):
+        yield token, arguments
+
+
+def _function_bodies(
+    tokens: Sequence[CToken],
+) -> list[tuple[int, int, frozenset[str]]]:
+    """(first, last token index, annotated parameter names) of each function
+    body: a top-level `{` right after a parameter list's `)`."""
+    bodies: list[tuple[int, int, frozenset[str]]] = []
+    depth, start, names = 0, -1, frozenset[str]()
+    for i, token in enumerate(tokens):
+        if token.text == "{":
+            if depth == 0 and i > 0 and tokens[i - 1].text == ")":
+                opening, nested = i - 1, 0
+                while opening >= 0:
+                    nested += {")": 1, "(": -1}.get(tokens[opening].text, 0)
+                    if nested == 0:
+                        break
+                    opening -= 1
+                names = frozenset(
+                    argument[-1].text
+                    for argument in _call_arguments(tokens, opening)
+                    if argument
+                    and argument[-1].kind == "word"
+                    and any(t.text == _FORMAT_ANNOTATION for t in argument)
+                )
+                start = i
+            depth += 1
+        elif token.text == "}":
+            depth -= 1
+            if depth == 0 and start >= 0:
+                bodies.append((start, i, names))
+                start = -1
+    return bodies
+
+
+def _forwards_annotated_format(
+    call: FormatCall, bodies: Sequence[tuple[int, int, frozenset[str]]]
+) -> bool:
+    """True when `call` passes on the enclosing function's annotated format
+    parameter, whose callers the lint checks."""
+    if len(call.argument) != 1 or call.argument[0].kind != "word":
+        return False
+    return any(
+        first < call.position < last and call.argument[0].text in names
+        for first, last, names in bodies
+    )
+
+
+def _annotated_argument(arguments: Sequence[Sequence[CToken]]) -> int | None:
+    for index, argument in enumerate(arguments):
+        if any(token.text == _FORMAT_ANNOTATION for token in argument):
+            return index
+    return None
+
+
+def format_calls(
+    tokens: Sequence[CToken], functions: dict[str, int]
+) -> list[FormatCall]:
+    """The calls in tokens to any of functions (name -> format argument)."""
+    found: list[FormatCall] = []
+    for position, name, arguments in _indexed_calls(tokens):
+        index = functions.get(name.text)
+        # An annotated parameter list is the function's declaration.
+        if index is None or _annotated_argument(arguments) is not None:
+            continue
+        argument = tuple(arguments[index] if index < len(arguments) else [])
+        literal = bool(argument) and all(t.kind == "string" for t in argument)
+        found.append(
+            FormatCall(
+                name.text,
+                name.line,
+                argument if literal else (),
+                argument,
+                position,
+            )
+        )
+    return found
+
+
+_C_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+}
+_C_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]+)|([0-7]{1,3})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))",
+    re.DOTALL,
+)
+
+
+def c_unescape(body: str) -> str:
+    """A string literal's text (between the quotes) as the compiler reads it,
+    so that `\\x25` counts as the `%` it is."""
+
+    def one(match: re.Match[str]) -> str:
+        hex_digits, octal, short, long, other = match.groups()
+        if number := hex_digits or short or long:
+            return chr(min(int(number, 16), 0x10FFFF))
+        if octal:
+            return chr(int(octal, 8))
+        return _C_SIMPLE_ESCAPES.get(other, other)
+
+    return _C_ESCAPE_RE.sub(one, body)
+
+
+def _literal_body(literals: Sequence[CToken]) -> str:
+    """Concatenated string literals as one string, escapes still written."""
+    return "".join(t.text[t.text.index('"') + 1 : -1] for t in literals)
+
+
+def printf_conversions(fmt: str) -> list[Conversion]:
+    """The conversions in a format string; `%%` is not one."""
+    found: list[Conversion] = []
+    for match in _CONVERSION_RE.finditer(fmt):
+        if match.group() == "%%":
+            continue
+        conversion = match["conversion"]
+        positional = any(
+            match[group]
+            for group in ("position", "width_position", "precision_position")
+        )
+        key = (match["length"] or "") + conversion if conversion else ""
+        found.append(
+            Conversion(match.start(), match.group(), key, positional, match["flags"])
+        )
+    return found
+
+
+def _call_conversions(call: FormatCall) -> Iterable[tuple[bool, int, Conversion]]:
+    """(wide, source line, conversion) over a call's concatenated literals."""
+    # One wide piece makes the concatenation wide.
+    wide = any(token.text.startswith("L") for token in call.literals)
+    fmt = ""
+    starts: list[tuple[int, int]] = []
+    for token in call.literals:
+        starts.append((len(fmt), token.line))
+        fmt += c_unescape(token.text[token.text.index('"') + 1 : -1])
+    # printf stops at the first NUL: what follows is never read.
+    fmt = fmt.split("\0", 1)[0]
+    for conversion in printf_conversions(fmt):
+        line = [line for start, line in starts if start <= conversion.offset][-1]
+        yield wide, line, conversion
+
+
+# A statement that starts with one of these may not run.
+_C_CONTROL_KEYWORDS = frozenset(
+    {
+        "if",
+        "else",
+        "for",
+        "while",
+        "do",
+        "switch",
+        "case",
+        "default",
+        "return",
+        "goto",
+        "break",
+        "continue",
+    }
+)
+
+
+def _preprocessor_layout(tokens: Sequence[CToken]) -> tuple[list[int], set[int]]:
+    """For each token, how many #if/#ifdef/#ifndef blocks enclose it; and the
+    indexes of the tokens that make up directives."""
+    depths: list[int] = []
+    directive: set[int] = set()
+    depth, directive_line = 0, -1
+    for i, token in enumerate(tokens):
+        if i == 0 or tokens[i - 1].line != token.line:
+            continued = i > 0 and (i - 1) in directive and tokens[i - 1].text == "\\"
+            directive_line = token.line if continued else -1
+            if token.text == "#":
+                directive_line = token.line
+                word = tokens[i + 1].text if i + 1 < len(tokens) else ""
+                if word in ("if", "ifdef", "ifndef"):
+                    depth += 1
+                elif word == "endif":
+                    depth -= 1
+        if token.line == directive_line:
+            directive.add(i)
+        depths.append(depth)
+    return depths, directive
+
+
+def _always_runs(
+    tokens: Sequence[CToken],
+    position: int,
+    bodies: Sequence[tuple[int, int, frozenset[str]]],
+    layout: tuple[list[int], set[int]],
+) -> bool:
+    """True when the call at tokens[position] runs whenever its function
+    does: inside no preprocessor conditional, directly in the function's body
+    (not in a nested block) and in a statement no control keyword starts."""
+    depths, directive = layout
+    if depths[position]:
+        return False
+    first = next((f for f, last, _ in bodies if f < position < last), None)
+    if first is None:
+        return False
+    nesting = 0
+    for token in tokens[first + 1 : position]:
+        nesting += {"{": 1, "(": 1, "[": 1, "}": -1, ")": -1, "]": -1}.get(
+            token.text, 0
+        )
+    if nesting:
+        return False
+    i, parentheses = position - 1, 0
+    while i > first:
+        text = tokens[i].text
+        if i not in directive:
+            if text in (")", "]"):
+                parentheses += 1
+            elif text in ("(", "["):
+                parentheses -= 1
+            elif parentheses == 0 and text in (";", "{", "}"):
+                break
+        i -= 1
+    start = next(j for j in range(i + 1, position + 1) if j not in directive)
+    return tokens[start].text not in _C_CONTROL_KEYWORDS
+
+
+def _conformance_coverage(
+    conformance: Path,
+) -> tuple[set[tuple[bool, str]], list[str]]:
+    """The (wide, conversion) pairs the conformance test checks, and why any
+    of its calls cannot count.
+
+    A snprintf or swprintf call counts only when the next of the test's calls
+    is the check of the same format (check_narrow or check_wide), so a call
+    whose output is never compared vouches for nothing. Calls and checks that
+    might not run (under a preprocessor conditional, in a nested block, after
+    a control keyword) are left out, as if absent: a check compiled only on
+    some targets cannot vouch for the others.
+    """
+    tokens = c_tokens(conformance.read_text(encoding="utf-8"))
+    problems: list[str] = []
+    bodies = _function_bodies(tokens)
+    layout = _preprocessor_layout(tokens)
+    functions = {name: _PRINTF_FORMAT_ARG[name] for name in _CONFORMANCE_CHECKS}
+    formats = [
+        call
+        for call in format_calls(tokens, functions)
+        if _always_runs(tokens, call.position, bodies, layout)
+    ]
+    checks = {
+        position: (name.text, _literal_body(arguments[0]))
+        for position, name, arguments in _indexed_calls(tokens)
+        if name.text in _CONFORMANCE_CHECKS.values()
+        and arguments[0]
+        and all(t.kind == "string" for t in arguments[0])
+        and _always_runs(tokens, position, bodies, layout)
+    }
+    # Each format call, and the check or format call that comes next.
+    order = sorted([*checks, *(call.position for call in formats)])
+    covered: set[tuple[bool, str]] = set()
+    for call in formats:
+        later = order[order.index(call.position) + 1 :]
+        check = checks.get(later[0]) if later else None
+        if check == (_CONFORMANCE_CHECKS[call.name], _literal_body(call.literals)):
+            covered |= {(w, c.key) for w, _, c in _call_conversions(call)}
+            continue
+        problems.append(
+            f"{conformance}:{call.line}: this {call.name} is not followed by "
+            f"{_CONFORMANCE_CHECKS[call.name]} of the same format, so it covers "
+            "nothing"
+        )
+    return covered, problems
+
+
+def format_problems(source_dirs: Iterable[Path], conformance: Path) -> list[str]:
+    """`path:line: why` for every format the conformance test does not vouch for.
+
+    The covered conversions are the ones the test checks (narrow and wide
+    counted apart). A printf-family name that is not called directly (an
+    alias, a function pointer) would hide its calls, so it is refused too.
+    """
+    covered, problems = _conformance_coverage(conformance)
+
+    sources = {
+        path: c_tokens(path.read_text(encoding="utf-8"))
+        for path in files_under(source_dirs, (".c", ".h"))
+    }
+    functions = dict(_PRINTF_FORMAT_ARG)
+    for tokens in sources.values():
+        for name, arguments in _calls(tokens):
+            if (index := _annotated_argument(arguments)) is not None:
+                functions[name.text] = index
+
+    for path, tokens in sources.items():
+        for i, token in enumerate(tokens):
+            if token.kind != "word":
+                continue
+            if token.text not in functions and _FORMATTING_NAME_RE.search(token.text):
+                instead = (
+                    "parse without scanf"
+                    if "scanf" in token.text
+                    else "use snprintf or swprintf"
+                )
+                problems.append(
+                    f"{path}:{token.line}: {token.text} is not checked here ({instead})"
+                )
+            elif token.text in functions and (
+                i + 1 == len(tokens) or tokens[i + 1].text != "("
+            ):
+                # format(printf, ...) names the checking style, not a function.
+                if (
+                    i >= 2
+                    and tokens[i - 1].text == "("
+                    and tokens[i - 2].text
+                    in (
+                        "format",
+                        "__format__",
+                    )
+                ):
+                    continue
+                problems.append(
+                    f"{path}:{token.line}: {token.text} used other than in a call "
+                    "hides its calls' formats"
+                )
+        bodies = _function_bodies(tokens)
+        for call in format_calls(tokens, functions):
+            if not call.literals:
+                # A v* function may forward the format its own annotated
+                # parameter received: its callers' formats are checked.
+                if call.name.startswith("v") and _forwards_annotated_format(
+                    call, bodies
+                ):
+                    continue
+                why = (
+                    "forwards a format that is not its function's "
+                    f"{_FORMAT_ANNOTATION} parameter (annotate it, so that its "
+                    "callers are checked)"
+                    if call.name.startswith("v")
+                    else "is not a string literal"
+                )
+                problems.append(f"{path}:{call.line}: the format of {call.name} {why}")
+                continue
+            for wide, line, conversion in _call_conversions(call):
+                if conversion.positional:
+                    why = f"positional argument in {conversion.text}"
+                elif not conversion.key:
+                    why = f"malformed conversion {conversion.text}"
+                elif "'" in conversion.flags:
+                    why = f"the ' flag in {conversion.text}: msvcrt has none"
+                elif wide and conversion.key in ("s", "c"):
+                    why = (
+                        f"{conversion.text} in a wide format: MSVC reads a wide "
+                        f"argument, C99 a narrow one (write %l{conversion.key})"
+                    )
+                elif (wide, conversion.key) not in covered:
+                    why = (
+                        f"{conversion.text} not covered by "
+                        "daemon/tests/format_conformance.c"
+                    )
+                else:
+                    continue
+                problems.append(f"{path}:{line}: {why}")
+    return problems
+
+
+def cmd_check_formats() -> None:
+    problems = format_problems(DAEMON_C_DIRS, FORMAT_CONFORMANCE_TEST)
+    if problems:
+        print("\n".join(problems))
+        sys.exit(f"error: check-formats: {len(problems)} problem(s)")
+    print("check-formats: pass")
+
+
 def elf_has_interp(program_headers: str) -> bool:
     """Parse `readelf -lW` output for an INTERP program header."""
     return any(line.split()[:1] == ["INTERP"] for line in program_headers.splitlines())
@@ -3690,6 +4187,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p = sub.add_parser("clang-tidy")
     p.add_argument("--build-dir", type=Path, required=True)
     sub.add_parser("cppcheck")
+    sub.add_parser("check-formats")
     p = sub.add_parser("cmake-format")
     p.add_argument("--check", action="store_true")
     sub.add_parser("proto-breaking")
@@ -3773,6 +4271,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_clang_tidy(args.build_dir.resolve())
         case "cppcheck":
             cmd_cppcheck()
+        case "check-formats":
+            cmd_check_formats()
         case "cmake-format":
             cmd_cmake_format(args.check)
         case "proto-breaking":

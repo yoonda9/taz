@@ -355,8 +355,9 @@ jobs:
       # aren't in the release bundle, so they ship as their own artifact. The
       # suite finds its helpers (taz_test_sleeper/_grandchild/_treeparent/
       # _exiter) next to the running taz_tests, so they only have to stay in
-      # one directory. The artifact flattens to its common ancestor (this tests
-      # dir), so linux-arm-test downloads it back to the same relative path.
+      # one directory; taz_test_format, the standalone printf check, ships with
+      # them. The artifact flattens to its common ancestor (this tests dir), so
+      # linux-arm-test downloads it back to the same relative path.
       - name: Upload aarch64 test executables
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -368,6 +369,7 @@ jobs:
             daemon/build/linux-musl-aarch64-release/tests/taz_test_grandchild
             daemon/build/linux-musl-aarch64-release/tests/taz_test_treeparent
             daemon/build/linux-musl-aarch64-release/tests/taz_test_exiter
+            daemon/build/linux-musl-aarch64-release/tests/taz_test_format
           if-no-files-found: error
 
       # The binary cross-built and passed verify-static; the native unit +
@@ -434,11 +436,11 @@ jobs:
         run: |
           d=daemon/build/linux-musl-aarch64-release/tests
           for exe in taz_tests taz_test_sleeper taz_test_grandchild taz_test_treeparent \
-            taz_test_exiter; do
+            taz_test_exiter taz_test_format; do
             test -f "$d/$exe" || { echo "missing $exe in artifact"; exit 1; }
             chmod +x "$d/$exe"
           done
-          (cd "$d" && ./taz_tests)
+          (cd "$d" && ./taz_test_format && ./taz_tests)
 
       - name: Python unit + integration tests (native aarch64 daemon)
         run: |
