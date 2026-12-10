@@ -353,12 +353,10 @@ jobs:
 
       # Hand the native-arm test job the (fully static) test executables; they
       # aren't in the release bundle, so they ship as their own artifact. The
-      # suite spawns helpers (taz_test_sleeper/_grandchild/_treeparent/_exiter)
-      # via paths baked absolute at build time ($<TARGET_FILE:...>), i.e. under
-      # /home/runner/work/taz/taz/daemon/build/<preset>/tests. Both runners use
-      # that same workspace root, so linux-arm-test restores these to the exact
-      # same relative path and the baked paths resolve. The artifact flattens to
-      # its common ancestor (this tests dir), so download restores that dir.
+      # suite finds its helpers (taz_test_sleeper/_grandchild/_treeparent/
+      # _exiter) next to the running taz_tests, so they only have to stay in
+      # one directory. The artifact flattens to its common ancestor (this tests
+      # dir), so linux-arm-test downloads it back to the same relative path.
       - name: Upload aarch64 test executables
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -414,8 +412,8 @@ jobs:
       - name: Install the Python environment
         run: uv sync --group dev
 
-      # Restore the test executables to the same build-tree path they were
-      # built at, so the helper paths baked into taz_tests resolve.
+      # Restore the test executables to their build-tree path, all in one
+      # directory: taz_tests looks for its helpers next to itself.
       - name: Download the aarch64 test executables
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -430,8 +428,8 @@ jobs:
 
       # Run the GoogleTest binary directly (ctest needs the build tree, which
       # isn't shipped); a non-zero exit fails the suite. cd into the tests dir
-      # to mirror ctest's WORKING_DIRECTORY; the spawned helpers resolve via
-      # their baked absolute paths.
+      # to mirror ctest's WORKING_DIRECTORY; the spawned helpers are found
+      # next to taz_tests.
       - name: C unit tests (native aarch64)
         run: |
           d=daemon/build/linux-musl-aarch64-release/tests

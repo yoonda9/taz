@@ -28,6 +28,7 @@
 #include "win32_token_test_support.h"
 #endif
 
+#include "helpers.h"
 #include "taz/exec.h"
 
 namespace
@@ -1430,7 +1431,7 @@ TEST_F(ExecSpawnTest, TimeoutKillsAsUserChildAndSetsTimedOut)
     taz_v1_KeyValue env[1];
 
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
     spec.timeout_ms = 300;
     spec.token = token.release();
@@ -1473,7 +1474,7 @@ TEST_F(ExecSpawnTest, CancelKillsAsUserChildAndSetsCancelled)
     taz_v1_KeyValue env[1];
 
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
     spec.token = token.release();
     (void)std::snprintf(spec.identity_user, sizeof(spec.identity_user), "%s",
@@ -1523,7 +1524,7 @@ TEST_F(ExecSpawnTest, TimeoutKillsAsUserGrandchildToo)
     // quickly rather than after the sleeper's full 60 s, the job took the
     // whole tree down together - cmd.exe and the sleeper it spawned - not
     // just the immediate child.
-    const char *const args[] = {"/c", TAZ_TEST_SLEEPER_PATH};
+    const char *const args[] = {"/c", taz_test_helper("taz_test_sleeper")};
     taz_exec_spec_t spec{};
     spec.file = cmd_exe.c_str();
     spec.args = args;
@@ -1695,7 +1696,7 @@ TEST_F(ExecSpawnTest, HandleCountIsStableAcrossAsUserSpawnBatches)
     }
     for (int i = 0; i < 3; i++)
     {
-        spawn_ok(TAZ_TEST_SLEEPER_PATH, 300U);
+        spawn_ok(taz_test_helper("taz_test_sleeper"), 300U);
     }
 
     DWORD after = 0;
@@ -1842,7 +1843,7 @@ TEST_F(ExecSpawnTest, UnrelatedDaemonEnvVarsSurviveUnchanged)
 TEST_F(ExecSpawnTest, TimeoutKillsChildAndSetsTimedOut)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
     spec.timeout_ms = 200;
 
@@ -1863,7 +1864,7 @@ TEST_F(ExecSpawnTest, TimeoutKillsChildAndSetsTimedOut)
 TEST_F(ExecSpawnTest, CancelKillsChildAndSetsCancelled)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;
@@ -1984,9 +1985,10 @@ void expect_tree_dies_on_cancel(uv_loop_t *loop)
 {
     const std::string pid_file = tree_pid_file();
     (void)std::remove(pid_file.c_str());
-    const char *const args[] = {TAZ_TEST_SLEEPER_PATH, pid_file.c_str()};
+    const char *const args[] = {taz_test_helper("taz_test_sleeper"),
+                                pid_file.c_str()};
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_TREEPARENT_PATH;
+    spec.file = taz_test_helper("taz_test_treeparent");
     spec.args = args;
     spec.args_count = 2;
     spec.max_output_bytes = 1024;
@@ -2078,7 +2080,7 @@ TEST_F(ExecSpawnTest, ForcedWin8PlusChildRunsToCompletionAndReturnsOutput)
 TEST_F(ExecSpawnTest, PidIsNonzeroAfterSpawnAndMatchesTheRealProcess)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;
@@ -2186,7 +2188,7 @@ void record_on_done_order(const taz_exec_result_t *result, void *arg)
 TEST_F(ExecSpawnTest, OnExitHookFiresBeforeOnDoneWhenGrandchildHoldsStdout)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_GRANDCHILD_PATH;
+    spec.file = taz_test_helper("taz_test_grandchild");
     spec.max_output_bytes = 1024;
 
     OnExitOrderProbe probe;
@@ -2311,7 +2313,7 @@ TEST_F(ExecSpawnTest, OnExitHookCannotBeArmedFromInsideOnDone)
 TEST_F(ExecSpawnTest, SignalReachesTheChildsProcessGroupOnPosix)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;
@@ -2334,7 +2336,7 @@ TEST_F(ExecSpawnTest, SignalReachesTheChildsProcessGroupOnPosix)
 TEST_F(ExecSpawnTest, SignalIgnoresSignumAndTerminatesTheJobOnWindows)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;
@@ -2362,7 +2364,7 @@ TEST_F(ExecSpawnTest, SignalIgnoresSignumAndTerminatesTheJobOnWindows)
 TEST_F(ExecSpawnTest, OutOfRangeSignumIsEinvalAndLeavesJobIntactOnWindows)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;
@@ -2382,7 +2384,7 @@ TEST_F(ExecSpawnTest, OutOfRangeSignumIsEinvalAndLeavesJobIntactOnWindows)
 TEST_F(ExecSpawnTest, OutOfRangeSignumDoesNotCrashAndLeavesChildSignalable)
 {
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     ExecOutcome outcome;

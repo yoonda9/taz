@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 #include <uv.h>
 
+#include "helpers.h"
 #include "taz/connection.h"
 #include "taz/exec.h"
 #include "taz/frame.h"
@@ -95,7 +96,7 @@ int StartSleeper(uv_loop_t *loop, ExecDoneCtx *ctx, taz_exec_t **out)
 {
     taz_exec_spec_t spec;
     (void)std::memset(&spec, 0, sizeof(spec));
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = kMaxOutputBytes;
     return taz_exec_start(loop, &spec, OnTestExecDone, ctx, out);
 }

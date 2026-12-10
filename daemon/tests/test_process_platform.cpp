@@ -17,6 +17,7 @@
 #include <gtest/gtest.h>
 #include <uv.h>
 
+#include "helpers.h"
 #include "taz/process.h"
 
 #ifdef _WIN32
@@ -541,12 +542,13 @@ uint32_t SpawnSleeper(uv_loop_t *loop, uv_process_t *process,
     // const, even though uv_spawn only reads it); args itself is never
     // reassigned after this initializer, so the elements are declared
     // const and cast away only at the one point libuv's API demands it.
-    char *const args[] = {const_cast<char *>(TAZ_TEST_SLEEPER_PATH), nullptr};
+    char *const args[] = {
+        const_cast<char *>(taz_test_helper("taz_test_sleeper")), nullptr};
     uv_process_options_t options;
 
     std::memset(&options, 0, sizeof(options));
     options.exit_cb = OnSleeperExit;
-    options.file = TAZ_TEST_SLEEPER_PATH;
+    options.file = taz_test_helper("taz_test_sleeper");
     options.args = const_cast<char **>(args);
 
     process->data = outcome;
@@ -771,13 +773,13 @@ TEST_F(ProcessSpawnTest, UnknownSignalIsInvalidRequestAndSleeperStaysAlive)
 // test waitpid()s it only at the very end, after the sample assertions.
 TEST(ProcessWatchZombie, SampleReportsExitedWithZombieState)
 {
+    const char *const sleeper = taz_test_helper("taz_test_sleeper");
     const pid_t child = fork();
     ASSERT_NE(child, -1);
     if (child == 0)
     {
-        char *const args[] = {const_cast<char *>(TAZ_TEST_SLEEPER_PATH),
-                              nullptr};
-        execv(TAZ_TEST_SLEEPER_PATH, args);
+        char *const args[] = {const_cast<char *>(sleeper), nullptr};
+        execv(sleeper, args);
         _exit(127);
     }
 

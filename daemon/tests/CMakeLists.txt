@@ -27,6 +27,7 @@ target_link_libraries(taz_test_exiter PRIVATE taz_warnings)
 
 add_executable(
     taz_tests
+    helpers.cpp
     test_proto.cpp
     test_frame.cpp
     test_reassembly.cpp
@@ -71,11 +72,9 @@ target_link_libraries(taz_tests PRIVATE taz_core taz_cxx_warnings
 # Private handler headers (e.g. handlers/command.h) live under src/, which
 # taz_core does not expose publicly.
 target_include_directories(taz_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
-target_compile_definitions(
-    taz_tests
-    PRIVATE TAZ_TEST_SLEEPER_PATH="$<TARGET_FILE:taz_test_sleeper>"
-            TAZ_TEST_GRANDCHILD_PATH="$<TARGET_FILE:taz_test_grandchild>"
-            TAZ_TEST_TREEPARENT_PATH="$<TARGET_FILE:taz_test_treeparent>"
-            TAZ_TEST_EXITER_PATH="$<TARGET_FILE:taz_test_exiter>")
+# The tests spawn these from their own directory (helpers.h), so they must be
+# built whenever taz_tests is.
+add_dependencies(taz_tests taz_test_sleeper taz_test_grandchild
+                 taz_test_treeparent taz_test_exiter)
 
 gtest_discover_tests(taz_tests)

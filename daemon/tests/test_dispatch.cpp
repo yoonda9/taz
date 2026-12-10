@@ -11,6 +11,7 @@
 #include <pb_encode.h>
 #include <uv.h>
 
+#include "helpers.h"
 #include "run_as_test_support.h"
 #include "taz/config.h"
 #include "taz/dispatch.h"
@@ -479,7 +480,8 @@ TEST(Dispatch, TimedOutCommandExecLogsTimedOut)
     d.conn_timeout_ms = 100U;
     WriteCtx wctx;
 
-    const auto payload = CommandExecRequestBytes(TAZ_TEST_SLEEPER_PATH, {});
+    const auto payload =
+        CommandExecRequestBytes(taz_test_helper("taz_test_sleeper"), {});
     const taz_frame_header_t h =
         MakeHeader(static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_REQUEST),
                    static_cast<uint16_t>(taz_v1_Opcode_OPCODE_COMMAND_EXEC),
@@ -657,7 +659,7 @@ TEST(Dispatch, CancelAllCancelsEveryRegisteredExec)
     d.loop = &loop;
 
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     bool cancelled = false;
@@ -853,7 +855,8 @@ TEST(Dispatch, CancelAllUnrefsConnViaOnDoneAfterCancellation)
     // A real COMMAND_EXEC request for the long-lived sleeper helper, routed
     // through taz_dispatch_frame exactly as handle_command_exec sees it in
     // production.
-    const auto payload = CommandExecRequestBytes(TAZ_TEST_SLEEPER_PATH, {});
+    const auto payload =
+        CommandExecRequestBytes(taz_test_helper("taz_test_sleeper"), {});
     const taz_frame_header_t h =
         MakeHeader(static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_REQUEST),
                    static_cast<uint16_t>(taz_v1_Opcode_OPCODE_COMMAND_EXEC),
@@ -1208,7 +1211,7 @@ TEST(Dispatch, CancelAllAbortsEveryOpsStreamAndStillCancelsExecs)
     d.loop = &loop;
 
     taz_exec_spec_t spec{};
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = 1024;
 
     bool cancelled = false;
@@ -1378,7 +1381,7 @@ TEST(Dispatch, CancelCommandExecStreamReturnsFalseAndExecIsUnaffected)
     // do), so taz_dispatch_cancel_stream must refuse it regardless of the
     // exec itself.
     const auto exec_payload =
-        CommandExecRequestBytes(TAZ_TEST_SLEEPER_PATH, {});
+        CommandExecRequestBytes(taz_test_helper("taz_test_sleeper"), {});
     const taz_frame_header_t exec_h =
         MakeHeader(static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_REQUEST),
                    static_cast<uint16_t>(taz_v1_Opcode_OPCODE_COMMAND_EXEC),

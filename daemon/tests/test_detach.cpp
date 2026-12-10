@@ -31,6 +31,7 @@
 #endif
 
 #include "file_test_support.h"
+#include "helpers.h"
 #include "run_as_test_support.h"
 #include "taz/task.h"
 #include "taz/task_registry.h"
@@ -284,7 +285,7 @@ TEST_F(FileHandlerTest,
 {
     const ScopedPrivilege unprivileged(0);
     const auto payload = DetachExecRequestBytes(
-        TAZ_TEST_SLEEPER_PATH, {}, /*monitor=*/true,
+        taz_test_helper("taz_test_sleeper"), {}, /*monitor=*/true,
         taz_v1_ErrorPriority_ERROR_PRIORITY_NONE, /*timeout_ms=*/0U,
         /*as_user=*/"alice");
     DispatchRequest(taz_v1_Opcode_OPCODE_DETACH, payload, 74U);
@@ -371,8 +372,9 @@ TEST_F(FileHandlerTest, DetachCompletedStoresDecodableResult)
 
 TEST_F(FileHandlerTest, DetachNonzeroExitIsFailedWithInternalErrorMessage)
 {
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"7"},
-                                                /*monitor=*/true);
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"7"},
+                               /*monitor=*/true);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 67U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse resp = taz_v1_DetachResponse_init_zero;
@@ -396,7 +398,7 @@ TEST_F(FileHandlerTest, DetachNonzeroExitIsFailedWithInternalErrorMessage)
 TEST_F(FileHandlerTest, DetachTimeoutIsFailedWithTimeoutError)
 {
     const auto payload = DetachExecRequestBytes(
-        TAZ_TEST_SLEEPER_PATH, {}, /*monitor=*/true,
+        taz_test_helper("taz_test_sleeper"), {}, /*monitor=*/true,
         taz_v1_ErrorPriority_ERROR_PRIORITY_NONE, /*timeout_ms=*/200U);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 68U);
     ASSERT_EQ(Frames().size(), 1U);
@@ -434,9 +436,9 @@ TEST_F(FileHandlerTest, DetachMonitorFalseIsFreedOnFinish)
 
 TEST_F(FileHandlerTest, DetachCancelledNeverEscalates)
 {
-    const auto payload =
-        DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH, {}, /*monitor=*/true,
-                               taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
+    const auto payload = DetachExecRequestBytes(
+        taz_test_helper("taz_test_sleeper"), {}, /*monitor=*/true,
+        taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 70U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse resp = taz_v1_DetachResponse_init_zero;
@@ -464,9 +466,9 @@ TEST_F(FileHandlerTest, DetachCancelledNeverEscalates)
 
 TEST_F(FileHandlerTest, DetachFailedCriticalEmitsErrorWithPriorityFlag)
 {
-    const auto payload =
-        DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"3"}, /*monitor=*/false,
-                               taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
+    const auto payload = DetachExecRequestBytes(
+        taz_test_helper("taz_test_exiter"), {"3"}, /*monitor=*/false,
+        taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
     DispatchRequest(taz_v1_Opcode_OPCODE_DETACH, payload, 71U);
 
     ASSERT_EQ(Frames().size(), 2U);
@@ -489,9 +491,9 @@ TEST_F(FileHandlerTest, DetachFailedCriticalEmitsErrorWithPriorityFlag)
 
 TEST_F(FileHandlerTest, DetachPriorityNotEmittedWhileConnectionIsClosing)
 {
-    const auto payload =
-        DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"3"}, /*monitor=*/false,
-                               taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
+    const auto payload = DetachExecRequestBytes(
+        taz_test_helper("taz_test_exiter"), {"3"}, /*monitor=*/false,
+        taz_v1_ErrorPriority_ERROR_PRIORITY_CRITICAL);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 72U);
     ASSERT_EQ(Frames().size(), 1U);
 
@@ -511,8 +513,9 @@ TEST_F(FileHandlerTest, DetachRegistersAndRecordsExitInTheRegistry)
 {
     taz_task_registry_reset_for_tests();
 
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"5"},
-                                                /*monitor=*/true);
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"5"},
+                               /*monitor=*/true);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 73U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse resp = taz_v1_DetachResponse_init_zero;
@@ -582,8 +585,9 @@ TEST_F(FileHandlerTest,
 
 TEST_F(FileHandlerTest, DetachMonitorFalseTaskKeepsItsRegistryEntryOnceFreed)
 {
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"6"},
-                                                /*monitor=*/false);
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"6"},
+                               /*monitor=*/false);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 74U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse resp = taz_v1_DetachResponse_init_zero;
@@ -605,8 +609,9 @@ TEST_F(FileHandlerTest, DetachMonitorFalseTaskKeepsItsRegistryEntryOnceFreed)
 
 TEST_F(FileHandlerTest, DetachKilledProcessRecordsItsSignalNotExitZero)
 {
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH, {},
-                                                /*monitor=*/true);
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_sleeper"), {},
+                               /*monitor=*/true);
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 75U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse resp = taz_v1_DetachResponse_init_zero;
@@ -634,7 +639,8 @@ TEST_F(FileHandlerTest, DetachKilledProcessRecordsItsSignalNotExitZero)
 TEST_F(FileHandlerTest, DetachDuringShutdownIsBusyAndCreatesNoTask)
 {
     taz_work_begin_shutdown();
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"0"});
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"0"});
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, payload, 76U);
     taz_work_reset_for_tests();
 
@@ -680,7 +686,8 @@ TEST_F(FileHandlerTest, DetachBusyWhenTheRegistryIsFullOfRunningProcesses)
         ASSERT_EQ(taz_task_registry_register(5000000U + i, 1U), 0);
     }
 
-    const auto payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"0"});
+    const auto payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"0"});
     DispatchRequest(taz_v1_Opcode_OPCODE_DETACH, payload, 78U);
 
     ASSERT_EQ(Frames().size(), 1U);

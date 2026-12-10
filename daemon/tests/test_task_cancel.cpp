@@ -22,6 +22,7 @@
 #include <uv.h>
 
 #include "file_test_support.h"
+#include "helpers.h"
 #include "taz/task.h"
 #include "taz/task_registry.h"
 #include "taz/v1/advanced.pb.h"
@@ -129,7 +130,8 @@ void FreeFinishedTask(taz_task_table_t &table, uint32_t task_id)
 
 TEST_F(FileHandlerTest, TaskCancelSignalZeroKillsTreeAndBecomesCancelled)
 {
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_sleeper"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 80U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -159,7 +161,8 @@ TEST_F(FileHandlerTest, TaskCancelSignalZeroKillsTreeAndBecomesCancelled)
 #ifndef _WIN32
 TEST_F(FileHandlerTest, TaskCancelNonzeroSignalIsAcceptedAndBecomesCancelled)
 {
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_sleeper"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 82U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -189,7 +192,8 @@ TEST_F(FileHandlerTest, TaskCancelNonzeroSignalIsAcceptedAndBecomesCancelled)
 
 TEST_F(FileHandlerTest, TaskCancelInvalidSignalIsInvalidRequest)
 {
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_sleeper"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 84U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -224,7 +228,8 @@ TEST_F(FileHandlerTest, TaskCancelInvalidSignalIsInvalidRequest)
 #else
 TEST_F(FileHandlerTest, TaskCancelInvalidSignalIsInvalidRequest)
 {
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_SLEEPER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_sleeper"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 84U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -265,7 +270,8 @@ TEST_F(FileHandlerTest, TaskCancelInvalidSignalIsInvalidRequest)
 
 TEST_F(FileHandlerTest, TaskCancelOnFinishedTaskIsNotAcceptedAndNoop)
 {
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 86U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -330,7 +336,8 @@ TEST_F(FileHandlerTest, TaskCancelRacingExitDoesNotUseAfterFree)
     // once the loop finally runs - exactly the race this handler's
     // task->exec == NULL check and on_done's exec-drop-first ordering must
     // survive.
-    const auto detach_payload = DetachExecRequestBytes(TAZ_TEST_EXITER_PATH);
+    const auto detach_payload =
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"));
     DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 90U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;

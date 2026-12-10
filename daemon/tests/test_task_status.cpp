@@ -20,6 +20,7 @@
 
 #include "file_test_support.h"
 #include "handlers/task_status.h"
+#include "helpers.h"
 #include "taz/task.h"
 #include "taz/task_registry.h"
 #include "taz/v1/advanced.pb.h"
@@ -334,7 +335,7 @@ TEST_F(FileHandlerTest, TaskStatusPollRunningThenCompletedWithDecodableResult)
 TEST_F(FileHandlerTest, TaskStatusPollFailedCarriesErrorAndStillAttachesResult)
 {
     const auto detach_payload =
-        DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"7"});
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"7"});
     DispatchRequest(taz_v1_Opcode_OPCODE_DETACH, detach_payload, 620U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
@@ -639,10 +640,11 @@ TEST_F(FileHandlerTest, TaskStatusConnectionCloseWhileSubscribedEndsCleanly)
 // 60 s interval here would otherwise outlast the 5 s wait.
 TEST_F(FileHandlerTest, TaskStatusSubscriptionOnMonitorFalseTaskGetsFinalFrame)
 {
-    DispatchRequestNoRun(taz_v1_Opcode_OPCODE_DETACH,
-                         DetachExecRequestBytes(TAZ_TEST_EXITER_PATH, {"0"},
-                                                /*monitor=*/false),
-                         690U);
+    DispatchRequestNoRun(
+        taz_v1_Opcode_OPCODE_DETACH,
+        DetachExecRequestBytes(taz_test_helper("taz_test_exiter"), {"0"},
+                               /*monitor=*/false),
+        690U);
     ASSERT_EQ(Frames().size(), 1U);
     taz_v1_DetachResponse detach_resp = taz_v1_DetachResponse_init_zero;
     ASSERT_TRUE(DecodeDetachResponse(Frames()[0], &detach_resp));

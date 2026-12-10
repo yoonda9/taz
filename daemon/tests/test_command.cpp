@@ -27,6 +27,7 @@
 #endif
 
 #include "handlers/command.h"
+#include "helpers.h"
 #include "run_as_test_support.h"
 #include "taz/exec.h"
 #include "taz/frame.h"
@@ -707,7 +708,8 @@ TEST_F(CommandExecSnapshotTest,
     SetConnTimeoutMs(150U);
 
     const auto start = std::chrono::steady_clock::now();
-    DispatchExec(encode_exec_request(TAZ_TEST_SLEEPER_PATH, 0U), 1U);
+    DispatchExec(encode_exec_request(taz_test_helper("taz_test_sleeper"), 0U),
+                 1U);
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
     ASSERT_EQ(Frames().size(), 1U);
@@ -724,7 +726,8 @@ TEST_F(CommandExecSnapshotTest, PerCallTimeoutOverridesConnectionDefault)
     SetConnTimeoutMs(600000U);
 
     const auto start = std::chrono::steady_clock::now();
-    DispatchExec(encode_exec_request(TAZ_TEST_SLEEPER_PATH, 150U), 1U);
+    DispatchExec(encode_exec_request(taz_test_helper("taz_test_sleeper"), 150U),
+                 1U);
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
     ASSERT_EQ(Frames().size(), 1U);
@@ -742,8 +745,8 @@ TEST_F(CommandExecSnapshotTest, LaterTimeoutSetDoesNotRetargetInFlightExec)
     // Mirrors a TIMEOUT_SET landing on the connection while this exec is
     // already running: handle_command_exec must have snapshotted 150 into
     // the spec before this mutation, not read conn_timeout_ms again later.
-    DispatchExec(encode_exec_request(TAZ_TEST_SLEEPER_PATH, 0U), 1U,
-                 [this]() { SetConnTimeoutMs(600000U); });
+    DispatchExec(encode_exec_request(taz_test_helper("taz_test_sleeper"), 0U),
+                 1U, [this]() { SetConnTimeoutMs(600000U); });
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
     EXPECT_EQ(ConnTimeoutMs(), 600000U);
@@ -1034,8 +1037,9 @@ TEST(CommandResolveAsUser, ConnectionIdentityDuplicationFailureReturnsInternal)
 TEST_F(CommandExecSnapshotTest, AsUserNotPrivilegedReturnsNotSupported)
 {
     const ScopedPrivilege unprivileged(0);
-    DispatchExec(
-        encode_exec_request_with_as_user(TAZ_TEST_SLEEPER_PATH, "alice"), 1U);
+    DispatchExec(encode_exec_request_with_as_user(
+                     taz_test_helper("taz_test_sleeper"), "alice"),
+                 1U);
 
     ASSERT_EQ(Frames().size(), 1U);
     EXPECT_EQ(unpack_header(Frames()[0]).type,
@@ -1059,8 +1063,9 @@ TEST_F(CommandExecSnapshotTest, AsUserPrivilegedUnknownUserReturnsNotFound)
     const ScopedPrivilege privileged(1);
     taz_run_as_set_passwd_path_for_tests("/nonexistent/taz-test-passwd");
 
-    DispatchExec(
-        encode_exec_request_with_as_user(TAZ_TEST_SLEEPER_PATH, "ghost"), 1U);
+    DispatchExec(encode_exec_request_with_as_user(
+                     taz_test_helper("taz_test_sleeper"), "ghost"),
+                 1U);
 
     taz_run_as_set_passwd_path_for_tests(nullptr);
 
@@ -1092,8 +1097,9 @@ TEST_F(CommandExecSnapshotTest,
     // uv_spawn failure (not a pre-spawn precedence rejection like the two
     // rows above) and proves map_spawn_error maps UV_EPERM to
     // PERMISSION_DENIED instead of falling through to INTERNAL.
-    DispatchExec(
-        encode_exec_request_with_as_user(TAZ_TEST_SLEEPER_PATH, "root"), 1U);
+    DispatchExec(encode_exec_request_with_as_user(
+                     taz_test_helper("taz_test_sleeper"), "root"),
+                 1U);
 
     ASSERT_EQ(Frames().size(), 1U);
     EXPECT_EQ(unpack_header(Frames()[0]).type,

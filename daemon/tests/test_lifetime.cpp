@@ -27,6 +27,7 @@
 #include <uv.h>
 
 #include "file_test_support.h"
+#include "helpers.h"
 #include "taz/connection.h"
 #include "taz/server.h"
 #include "taz/task.h"
@@ -83,7 +84,7 @@ int StartSleeper(uv_loop_t *loop, ExecDone *ed, taz_exec_t **out)
 {
     taz_exec_spec_t spec;
     (void)std::memset(&spec, 0, sizeof(spec));
-    spec.file = TAZ_TEST_SLEEPER_PATH;
+    spec.file = taz_test_helper("taz_test_sleeper");
     spec.max_output_bytes = kMaxOutputBytes;
     return taz_exec_start(loop, &spec, OnExecDone, ed, out);
 }
@@ -100,7 +101,8 @@ std::vector<uint8_t> DetachSleeperRequestBytes(bool monitor = true)
     auto req = std::make_unique<taz_v1_DetachRequest>();
     (void)std::memset(req.get(), 0, sizeof(*req));
     req->which_task = taz_v1_DetachRequest_exec_tag;
-    (void)std::strncpy(req->task.exec.command, TAZ_TEST_SLEEPER_PATH,
+    (void)std::strncpy(req->task.exec.command,
+                       taz_test_helper("taz_test_sleeper"),
                        sizeof(req->task.exec.command) - 1U);
     req->monitor = monitor;
 

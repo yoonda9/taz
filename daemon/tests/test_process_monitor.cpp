@@ -29,6 +29,7 @@
 
 #include "file_test_support.h"
 #include "handlers/process_monitor.h"
+#include "helpers.h"
 #include "taz/task_registry.h"
 #include "taz/v1/advanced.pb.h"
 #include "taz/v1/common.pb.h"
@@ -180,12 +181,13 @@ void OnSleeperExit(uv_process_t *process, int64_t exit_status, int term_signal)
 uint32_t SpawnSleeper(uv_loop_t *loop, uv_process_t *process,
                       SpawnOutcome *outcome)
 {
-    char *const args[] = {const_cast<char *>(TAZ_TEST_SLEEPER_PATH), nullptr};
+    char *const args[] = {
+        const_cast<char *>(taz_test_helper("taz_test_sleeper")), nullptr};
     uv_process_options_t options;
 
     std::memset(&options, 0, sizeof(options));
     options.exit_cb = OnSleeperExit;
-    options.file = TAZ_TEST_SLEEPER_PATH;
+    options.file = taz_test_helper("taz_test_sleeper");
     options.args = const_cast<char **>(args);
 
     process->data = outcome;
@@ -287,12 +289,12 @@ class ForkSleeper
     // user owns.
     ForkSleeper()
     {
+        const char *const sleeper = taz_test_helper("taz_test_sleeper");
         pid_ = fork();
         if (pid_ == 0)
         {
-            char *const args[] = {const_cast<char *>(TAZ_TEST_SLEEPER_PATH),
-                                  nullptr};
-            execv(TAZ_TEST_SLEEPER_PATH, args);
+            char *const args[] = {const_cast<char *>(sleeper), nullptr};
+            execv(sleeper, args);
             _exit(127);
         }
     }
