@@ -810,6 +810,16 @@ jobs:
       - id: tests
         run: just test-prebuilt ${{ matrix.preset }} --timeout 420
 
+      # libuv's per-test output, which the step log only summarises.
+      - if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.artifact }}-libuv-test-logs
+          path: |
+            out/libuv-test/${{ matrix.preset }}/*/*.log
+            out/libuv-test/${{ matrix.preset }}/*/results.json
+          if-no-files-found: ignore
+
       # Only a binary that passed every suite is published. Through dev.py:
       # the `release-bundle` recipe would build first.
       - id: release-bundle
