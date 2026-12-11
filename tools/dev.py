@@ -1451,7 +1451,13 @@ def _libuv_import(recipe: LibuvRecipe, tree: Path, *, force: bool) -> None:
         _rmtree_writable(tree)
     tarball = _libuv_tarball(recipe)
     tree.parent.mkdir(parents=True, exist_ok=True)
-    tmp = Path(tempfile.mkdtemp(dir=tree.parent, prefix="extract."))
+    # Not tempfile.mkdtemp: on Windows its directory gets an owner-only ACL
+    # with an OWNER RIGHTS entry, which the renamed tree would keep. That
+    # entry takes away the owner's implicit right to rewrite an ACL, so after
+    # libuv's fs_stat_no_permission denies Everyone, its `icacls /reset`
+    # fails and the fixture stays behind.
+    tmp = tree.parent / f"extract.{secrets.token_hex(8)}"
+    tmp.mkdir()
     try:
         with tarfile.open(tarball) as tar:
             tar.extractall(tmp, filter="data")
@@ -2059,6 +2065,17 @@ def _libuv_test_clean(src: Path) -> None:
     _libuv_git(src, "reset", "-q", "--hard", check=False)
     _libuv_git(src, "clean", "-ffdxq", check=False)
     if _libuv_test_dirty(src):
+        if IS_WINDOWS:
+            # A test killed between denying access to its fixture and
+            # putting the ACL back (fs_stat_no_permission,
+            # fs_open_readonly_acl) leaves a file nobody may change; its
+            # owner may still reset the ACL to the inherited one.
+            subprocess.run(
+                ["icacls", str(src), "/reset", "/T", "/C", "/Q"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
         _libuv_test_make_writable(src)
         _libuv_git(src, "clean", "-ffdxq", check=False)
         _libuv_git(src, "reset", "-q", "--hard", check=False)

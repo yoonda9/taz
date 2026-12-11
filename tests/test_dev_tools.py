@@ -2691,6 +2691,20 @@ def test_libuv_patches_import_builds_pristine_tree(libuv_lab: LibuvLab) -> None:
     assert not (libuv_lab.tree / "libuv-1.51.0").exists()
 
 
+def test_libuv_patches_import_unpacks_without_mkdtemp(
+    libuv_lab: LibuvLab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On Windows mkdtemp's owner-only ACL (with OWNER RIGHTS) would follow the
+    # renamed tree, and libuv's ACL tests could not restore their fixture.
+    def refuse(*_args: object, **_kwargs: object) -> str:
+        raise AssertionError("the tarball was unpacked through tempfile.mkdtemp")
+
+    monkeypatch.setattr(dev.tempfile, "mkdtemp", refuse)
+    dev.cmd_libuv_patches("import", force=False)
+    assert (libuv_lab.tree / "src" / "unix" / "core.c").is_file()
+    assert not list(libuv_lab.tree_root.glob("extract.*"))
+
+
 def test_libuv_patches_import_rejects_checksum_mismatch(
     libuv_lab: LibuvLab, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3448,6 +3462,45 @@ def test_libuv_test_clean_leaves_what_a_link_points_to_alone(tmp_path: Path) -> 
         assert outside.stat().st_mode & 0o777 == 0o555
     finally:
         outside.chmod(0o755)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX directory modes")
+@pytest.mark.parametrize("windows", [True, False])
+def test_libuv_test_clean_resets_the_acls_on_windows_before_its_last_try(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, windows: bool
+) -> None:
+    # A test killed between its `icacls /deny` and its reset leaves a file only
+    # an ACL reset frees; a read-only directory stands in for it here.
+    src = tmp_path / "src"
+    _git_tree(src)
+    stuck = src / "stuck"
+    stuck.mkdir()
+    (stuck / "file").write_text("x")
+    stuck.chmod(0o555)
+    monkeypatch.setattr(dev, "IS_WINDOWS", windows)
+    real_run = subprocess.run
+    icacls: list[list[str]] = []
+
+    def run(cmd: list[str], *args: Any, **kwargs: Any) -> Any:
+        if cmd[0] == "icacls":
+            icacls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(dev.subprocess, "run", run)
+    try:
+        dev._libuv_test_clean(src)
+    finally:
+        if stuck.exists():
+            stuck.chmod(0o755)
+    assert not stuck.exists()
+    expected = [["icacls", str(src), "/reset", "/T", "/C", "/Q"]] if windows else []
+    assert icacls == expected
+
+    # A tree the first `git clean` empties never gets that far.
+    (src / "fixture").write_text("x")
+    dev._libuv_test_clean(src)
+    assert icacls == expected
 
 
 @pytest.mark.parametrize("phase", ["configure", "build"])
