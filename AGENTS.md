@@ -127,7 +127,10 @@ preset>` judges that preset's Conan-built `libuv.a` the same way as a legacy
   lib, from `llvm-nm -u` (every undefined symbol, not only `__imp_` ones).
 - **Legacy presets:** `windows-legacy-debug` (`legacy_fallbacks=True`) and
   `windows-forced-legacy-debug` (also `force_legacy=True`) compose a partial
-  profile after `windows-static`, so the pin flips for libuv only.
+  profile after `windows-static`, so the pin flips for libuv only. The forced
+  preset also forces tazd's own fallbacks (CMake `TAZ_DAEMON_FORCED_FALLBACKS`:
+  it reports XP and every post-XP lookup is missing); `tazd --version` says so,
+  and the Python suite adjusts its expectations from that line.
 - **`mingw-i686-release` / `mingw-x86_64-release`** are cross-built from Linux
   with the pinned llvm-mingw (clang + lld, msvcrt), `legacy_fallbacks=True`
   and each its own Conan home (`conan-mingw-<arch>`), on x86_64 Linux only.
@@ -199,7 +202,10 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   run of `tazd --version`. Fails by design on a glibc preset such as
   `linux-release`. On a mingw preset it reads the PE with the toolchain's
   `llvm-readobj` instead: machine type, OS/subsystem stamp (5.0 i686, 5.2
-  x86_64) and a system-DLL-only import set; no docker smoke.
+  x86_64), a system-DLL-only import set, none of the post-XP functions in
+  `TAZD_LEGACY_IMPORTS` or `LIBUV_LEGACY_IMPORTS` (nor the ANSI twin of one,
+  nor any `K32*` name) and DllCharacteristics exactly `0x8140` (i686) or
+  `0x8160` (x86_64); no docker smoke.
 
 ## CI
 
