@@ -90,7 +90,8 @@ extern "C"
      * in taz_run_as_passwd_path() (NOT_FOUND on a miss; message left ""
      * either way, so the two existing callers keep their own literal
      * message); Windows runs an S4U logon (taz_run_as_win32_logon) and
-     * fills message with the real LSA/Win32 failure text on failure. On success
+     * fills message with the real LSA/Win32 failure text on failure - before
+     * Windows 7 it refuses with NOT_SUPPORTED and no LSA call. On success
      * returns 0, out->user holds the sanitized name, and (Windows only)
      * out->token is a primary HANDLE the caller owns (close with
      * taz_run_as_identity_close/taz_run_as_token_close). On failure returns -1,

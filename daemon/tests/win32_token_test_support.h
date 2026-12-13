@@ -11,6 +11,41 @@
 
 #include <windows.h>
 
+#include "taz/win32_compat.h"
+
+// The kernel32 functions the as-user spawn looks up at run time.
+inline constexpr taz_win32_proc_id_t AS_USER_PROCS[] = {
+    TAZ_WIN32_COMPARE_STRING_ORDINAL,
+    TAZ_WIN32_NEED_CURRENT_DIRECTORY_FOR_EXE_PATH_W,
+    TAZ_WIN32_INITIALIZE_PROC_THREAD_ATTRIBUTE_LIST,
+    TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE,
+    TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST,
+};
+
+// Looks the as-user functions up for real while in scope. A
+// forced-fallbacks build reports them all missing, so rows that spawn with a
+// token need this.
+class ScopedAsUserProcs
+{
+  public:
+    ScopedAsUserProcs()
+    {
+        for (const taz_win32_proc_id_t id : AS_USER_PROCS)
+        {
+            taz_win32_set_missing_for_tests(id, 0);
+        }
+    }
+    ~ScopedAsUserProcs()
+    {
+        for (const taz_win32_proc_id_t id : AS_USER_PROCS)
+        {
+            taz_win32_set_missing_for_tests(id, -1);
+        }
+    }
+    ScopedAsUserProcs(const ScopedAsUserProcs &) = delete;
+    ScopedAsUserProcs &operator=(const ScopedAsUserProcs &) = delete;
+};
+
 // Closes a HANDLE on scope exit. A default-constructed or moved-from
 // instance holds nullptr, treated the same as INVALID_HANDLE_VALUE: nothing
 // to close.

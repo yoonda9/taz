@@ -1106,15 +1106,33 @@ static int env_name_len(const wchar_t *entry)
     return (int)((eq != NULL) ? (size_t)(eq - entry) : wcslen(entry));
 }
 
+/* The functions the as-user path calls that Windows XP lacks, looked up at
+ * run time (taz_win32_proc). RUN_AS is refused long before they are missing,
+ * so a failed lookup is an error, never a fallback. */
+typedef int(WINAPI *compare_string_ordinal_fn_t)(LPCWCH, int, LPCWCH, int,
+                                                 BOOL);
+typedef BOOL(WINAPI *need_current_directory_fn_t)(LPCWSTR);
+typedef BOOL(WINAPI *init_attr_list_fn_t)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD,
+                                          DWORD, PSIZE_T);
+typedef BOOL(WINAPI *update_attr_fn_t)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD,
+                                       DWORD_PTR, PVOID, SIZE_T, PVOID,
+                                       PSIZE_T);
+typedef VOID(WINAPI *delete_attr_list_fn_t)(LPPROC_THREAD_ATTRIBUTE_LIST);
+
 /* qsort order for an environment block: by name, case-insensitively, as
- * CreateProcess documents and uv_spawn builds its own blocks. */
+ * CreateProcess documents and uv_spawn builds its own blocks. The caller has
+ * checked that CompareStringOrdinal is there. */
 static int compare_env_entries(const void *a, const void *b)
 {
     const wchar_t *entry_a = *(const wchar_t *const *)a;
     const wchar_t *entry_b = *(const wchar_t *const *)b;
 
-    return CompareStringOrdinal(entry_a, env_name_len(entry_a), entry_b,
-                                env_name_len(entry_b), TRUE) -
+    compare_string_ordinal_fn_t compare =
+        (compare_string_ordinal_fn_t)taz_win32_proc(
+            TAZ_WIN32_COMPARE_STRING_ORDINAL);
+
+    return compare(entry_a, env_name_len(entry_a), entry_b,
+                   env_name_len(entry_b), TRUE) -
            CSTR_EQUAL;
 }
 
@@ -1128,6 +1146,12 @@ static int compare_env_entries(const void *a, const void *b)
  * and destroyed that one) - just a plain heap buffer, freed with free(). */
 static int build_wide_env_block(char *const *envp, wchar_t **out_block)
 {
+    /* qsort's comparator has no way to report an error. */
+    if (taz_win32_proc(TAZ_WIN32_COMPARE_STRING_ORDINAL) == NULL)
+    {
+        return UV_ENOSYS;
+    }
+
     size_t count = 0U;
     /* False positive, same root cause as free_env's guard above. */
     // NOLINTNEXTLINE(clang-analyzer-security.ArrayBound)
@@ -1367,7 +1391,14 @@ static int search_path_as_user(const wchar_t *file_w, const wchar_t *path_w,
     {
         const wchar_t *p = path_w;
 
-        if (NeedCurrentDirectoryForExePathW(L"") != FALSE)
+        need_current_directory_fn_t need_current_directory =
+            (need_current_directory_fn_t)taz_win32_proc(
+                TAZ_WIN32_NEED_CURRENT_DIRECTORY_FOR_EXE_PATH_W);
+        if (need_current_directory == NULL)
+        {
+            rc = UV_ENOSYS;
+        }
+        else if (need_current_directory(L"") != FALSE)
         {
             found = try_extensions(cwd, cwd_len, L"", 0U, file_w, file_len,
                                    name_has_ext, &rc);
@@ -1554,6 +1585,9 @@ static int spawn_as_user(uv_loop_t *loop, const taz_exec_spec_t *spec,
     int err_fd = -1;
     LPPROC_THREAD_ATTRIBUTE_LIST attr_list = NULL;
     SIZE_T attr_list_size = 0U;
+    init_attr_list_fn_t init_attr_list = NULL;
+    update_attr_fn_t update_attr = NULL;
+    delete_attr_list_fn_t delete_attr_list = NULL;
     /* Must stay valid from UpdateProcThreadAttribute through
      * DeleteProcThreadAttributeList (MS docs): a nested block that closed
      * before that call let the compiler reuse this stack slot. */
@@ -1739,7 +1773,19 @@ static int spawn_as_user(uv_loop_t *loop, const taz_exec_spec_t *spec,
     }
     err_fd = -1;
 
-    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_list_size);
+    init_attr_list = (init_attr_list_fn_t)taz_win32_proc(
+        TAZ_WIN32_INITIALIZE_PROC_THREAD_ATTRIBUTE_LIST);
+    update_attr = (update_attr_fn_t)taz_win32_proc(
+        TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE);
+    delete_attr_list = (delete_attr_list_fn_t)taz_win32_proc(
+        TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST);
+    if (init_attr_list == NULL || update_attr == NULL ||
+        delete_attr_list == NULL)
+    {
+        rc = UV_ENOSYS;
+        goto fail;
+    }
+    init_attr_list(NULL, 1, 0, &attr_list_size);
     if (attr_list_size == 0U)
     {
         rc = uv_translate_sys_error((int)GetLastError());
@@ -1752,9 +1798,12 @@ static int spawn_as_user(uv_loop_t *loop, const taz_exec_spec_t *spec,
         rc = UV_ENOMEM;
         goto fail;
     }
-    if (!InitializeProcThreadAttributeList(attr_list, 1, 0, &attr_list_size))
+    if (!init_attr_list(attr_list, 1, 0, &attr_list_size))
     {
         rc = uv_translate_sys_error((int)GetLastError());
+        /* Never initialized, so freed without the delete call. */
+        HeapFree(GetProcessHeap(), 0, attr_list);
+        attr_list = NULL;
         goto fail;
     }
 
@@ -1764,9 +1813,8 @@ static int spawn_as_user(uv_loop_t *loop, const taz_exec_spec_t *spec,
     handles[0] = stdin_h;
     handles[1] = out_child;
     handles[2] = err_child;
-    if (!UpdateProcThreadAttribute(
-            attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (void *)handles,
-            sizeof(handles), NULL, NULL))
+    if (!update_attr(attr_list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                     (void *)handles, sizeof(handles), NULL, NULL))
     {
         rc = uv_translate_sys_error((int)GetLastError());
         goto fail;
@@ -1795,7 +1843,7 @@ static int spawn_as_user(uv_loop_t *loop, const taz_exec_spec_t *spec,
     /* Needed on neither outcome from here on: attr_list and the three child
      * handle copies are the daemon's own, separate from whatever the child
      * inherited on success. */
-    DeleteProcThreadAttributeList(attr_list);
+    delete_attr_list(attr_list);
     HeapFree(GetProcessHeap(), 0, attr_list);
     attr_list = NULL;
     (void)CloseHandle(stdin_h);
@@ -1862,7 +1910,7 @@ fail:
     free(cwd_w);
     if (attr_list != NULL)
     {
-        DeleteProcThreadAttributeList(attr_list);
+        delete_attr_list(attr_list);
         HeapFree(GetProcessHeap(), 0, attr_list);
     }
     if (stdin_h != NULL)

@@ -801,6 +801,7 @@ TEST_F(CommandResolveAsUserTest,
     WritePasswd("alice:x:4242:4243:Alice:/home/alice:/bin/bash\n");
     const ScopedPasswdPath passwd(PasswdPath());
 #else
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(taz_v1_ErrorCode_ERROR_CODE_NOT_FOUND,
                             "LsaLogonUser(MSV1_0): no such user (fake)");
 #endif
@@ -844,6 +845,7 @@ TEST_F(CommandResolveAsUserTest,
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(own_token.get());
 #endif
 
@@ -885,6 +887,39 @@ TEST_F(CommandResolveAsUserTest,
     taz_run_as_token_close(spec.token);
 #endif
 }
+
+#ifdef _WIN32
+
+TEST_F(CommandResolveAsUserTest,
+       PerCallOverrideBeforeWindows7IsNotSupportedWithoutALogon)
+{
+    const ScopedPrivilege privileged(1);
+    const ScopedVersion vista(6, 0);
+    const ScopedLogon logon(taz_v1_ErrorCode_ERROR_CODE_NOT_FOUND,
+                            "the logon must not be reached");
+
+    auto req = std::make_unique<taz_v1_CommandExecRequest>();
+    (void)strncpy(req->as_user, "alice", sizeof(req->as_user) - 1U);
+
+    const taz_dispatch_t d{};
+    taz_exec_spec_t spec{};
+    taz_v1_ErrorCode error_code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *error_message = nullptr;
+    char message_buf[256];
+
+    EXPECT_NE(taz_command_resolve_as_user(&d, req.get(), &spec, &error_code,
+                                          &error_message, message_buf,
+                                          sizeof(message_buf)),
+              0);
+    EXPECT_EQ(error_code, taz_v1_ErrorCode_ERROR_CODE_NOT_SUPPORTED);
+    EXPECT_STREQ(error_message,
+                 "RUN_AS of another user needs Windows 7 or later");
+    EXPECT_EQ(ScopedLogon::calls(), 0);
+    EXPECT_FALSE(spec.switch_identity);
+    EXPECT_EQ(spec.token, nullptr);
+}
+
+#endif /* _WIN32 */
 
 TEST(CommandResolveAsUser, ConnectionIdentityAppliesWhenAsUserEmpty)
 {

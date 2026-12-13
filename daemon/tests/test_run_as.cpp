@@ -256,6 +256,7 @@ TEST_F(RunAsHandlerTest, PrivilegedNamedUserStoresIdentityAndRespondsSuccess)
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(own_token.get());
 #endif
 
@@ -303,6 +304,7 @@ TEST_F(RunAsHandlerTest, PrivilegedUnknownUserReturnsNotFound)
     WriteFile(passwd_path, "alice:x:4242:4243:Alice:/home/alice:/bin/bash\n");
     const ScopedPasswdPath passwd(passwd_path);
 #else
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(taz_v1_ErrorCode_ERROR_CODE_NOT_FOUND,
                             "LsaLogonUser(MSV1_0): no such user (fake)");
 #endif
@@ -349,6 +351,7 @@ TEST_F(RunAsHandlerTest, NamedUserThenEmptyUserClosesThePreviousToken)
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(own_token.get());
 #endif
 
@@ -391,6 +394,7 @@ TEST_F(RunAsHandlerTest, NamedUserIsInForceBeforeTheLoopRuns)
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(own_token.get());
 #endif
 
@@ -418,6 +422,7 @@ TEST_F(RunAsHandlerTest, PipelinedNamedUserThenResetEndsReset)
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedVersion windows7(6, 1);
     const ScopedLogon logon(own_token.get());
 #endif
 
@@ -434,7 +439,60 @@ TEST_F(RunAsHandlerTest, PipelinedNamedUserThenResetEndsReset)
     EXPECT_EQ(Dispatch().run_as_token, nullptr);
 }
 
-#ifndef _WIN32
+#ifdef _WIN32
+
+// Before Windows 7 only the daemon's own identity is available: a named user
+// is refused before any logon call.
+TEST_F(RunAsHandlerTest, NamedUserBeforeWindows7IsNotSupportedWithoutALogon)
+{
+    const ScopedPrivilege privileged(1);
+    const ScopedVersion vista(6, 0);
+    const ScopedLogon logon(taz_v1_ErrorCode_ERROR_CODE_NOT_FOUND,
+                            "the logon must not be reached");
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_RUN_AS, encode_run_as_request("alice"),
+                    1U);
+
+    ASSERT_EQ(Frames().size(), 1U);
+    EXPECT_EQ(unpack_header(Frames()[0]).type,
+              static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_ERROR));
+    taz_v1_ErrorInfo err = taz_v1_ErrorInfo_init_zero;
+    const std::vector<uint8_t> body = frame_payload(Frames()[0]);
+    pb_istream_t istream = pb_istream_from_buffer(body.data(), body.size());
+    ASSERT_TRUE(pb_decode(&istream, taz_v1_ErrorInfo_fields, &err));
+    EXPECT_EQ(err.code, taz_v1_ErrorCode_ERROR_CODE_NOT_SUPPORTED);
+    EXPECT_STREQ(err.message,
+                 "RUN_AS of another user needs Windows 7 or later");
+    EXPECT_EQ(ScopedLogon::calls(), 0);
+    EXPECT_EQ(Dispatch().run_as_active, 0);
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+}
+
+TEST_F(RunAsHandlerTest, EmptyUserBeforeWindows7StillResets)
+{
+    const ScopedPrivilege privileged(1);
+    const ScopedVersion vista(6, 0);
+    Dispatch().run_as_active = 1;
+    (void)snprintf(Dispatch().run_as_user, sizeof(Dispatch().run_as_user), "%s",
+                   "alice");
+    char daemon_user[256];
+    taz_run_as_daemon_user(daemon_user, sizeof(daemon_user));
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_RUN_AS, encode_run_as_request(""), 1U);
+
+    ASSERT_EQ(Frames().size(), 1U);
+    EXPECT_EQ(unpack_header(Frames()[0]).type,
+              static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_RESPONSE));
+    taz_v1_RunAsResponse resp = taz_v1_RunAsResponse_init_zero;
+    const std::vector<uint8_t> body = frame_payload(Frames()[0]);
+    pb_istream_t istream = pb_istream_from_buffer(body.data(), body.size());
+    ASSERT_TRUE(pb_decode(&istream, taz_v1_RunAsResponse_fields, &resp));
+    EXPECT_TRUE(resp.success);
+    EXPECT_STREQ(resp.effective_user, daemon_user);
+    EXPECT_EQ(Dispatch().run_as_active, 0);
+}
+
+#else
 
 TEST_F(RunAsHandlerTest, PrivilegedEmptyUserResetsActiveIdentity)
 {
@@ -492,4 +550,4 @@ TEST_F(RunAsHandlerTest, PrivilegedResetReportsDecimalUidWhenDaemonHasNoEntry)
     EXPECT_EQ(std::string(resp.effective_user), std::to_string(geteuid()));
 }
 
-#endif /* !_WIN32 */
+#endif /* _WIN32 */

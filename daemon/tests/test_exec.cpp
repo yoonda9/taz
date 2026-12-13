@@ -708,6 +708,9 @@ class ExecSpawnTest : public ::testing::Test
   private:
     uv_loop_t loop_{};
     std::string exe_;
+#ifdef _WIN32
+    ScopedAsUserProcs as_user_procs_;
+#endif
 };
 
 TEST_F(ExecSpawnTest, SuccessfulSpawnCallsOnDoneOnceWithOutput)
@@ -981,6 +984,50 @@ TEST_F(ExecSpawnTest, NonexistentFileFailsSpawnAsUserAndClosesTheToken)
     ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
 
     EXPECT_FALSE(watch.StillOpen());
+}
+
+// A bare file name, so the path search runs too.
+TEST_F(ExecSpawnTest, MissingAsUserFunctionFailsTheSpawnWithEnosys)
+{
+    std::string reason;
+    if (!OwnPrimaryToken(&reason).valid())
+    {
+        GTEST_SKIP() << reason;
+    }
+    const std::string username = OwnEnvVarUtf8(L"USERNAME");
+    ASSERT_FALSE(username.empty());
+
+    for (const taz_win32_proc_id_t id : AS_USER_PROCS)
+    {
+        SCOPED_TRACE(static_cast<int>(id));
+        ScopedHandle owned = OwnPrimaryToken(&reason);
+        ASSERT_TRUE(owned.valid()) << reason;
+        const HandleCloseWatch watch(owned.get());
+        ASSERT_TRUE(watch.armed());
+
+        const char *const args[] = {"/c", "exit 0"};
+        taz_exec_spec_t spec{};
+        spec.file = "cmd.exe";
+        spec.args = args;
+        spec.args_count = 2;
+        spec.max_output_bytes = 1024;
+        spec.token = owned.release();
+        (void)std::snprintf(spec.identity_user, sizeof(spec.identity_user),
+                            "%s", username.c_str());
+
+        ExecOutcome outcome;
+        taz_exec_t *x = nullptr;
+        taz_win32_set_missing_for_tests(id, 1);
+        const int rc =
+            taz_exec_start(Loop(), &spec, record_outcome, &outcome, &x);
+        taz_win32_set_missing_for_tests(id, 0);
+        EXPECT_EQ(rc, UV_ENOSYS);
+        EXPECT_EQ(x, nullptr);
+
+        ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+        EXPECT_FALSE(outcome.called);
+        EXPECT_FALSE(watch.StillOpen());
+    }
 }
 
 // --- file resolution along the child's own PATH -----------------------

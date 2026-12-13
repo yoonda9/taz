@@ -13,6 +13,7 @@
 
 #ifdef _WIN32
 #include "taz/run_as_win32.h"
+#include "taz/win32_compat.h"
 #endif
 
 // Forces taz_run_as_privileged()'s answer: 1 for the privileged rows, 0 for
@@ -84,9 +85,16 @@ inline std::string &LogonMessage()
     return message;
 }
 
+inline int &LogonCalls()
+{
+    static int calls = 0;
+    return calls;
+}
+
 inline int LogonFn(const char *, void **token, taz_v1_ErrorCode *code,
                    char *message, size_t message_size)
 {
+    ++LogonCalls();
     if (LogonSucceeds())
     {
         *token = taz_run_as_token_dup(LogonToken(), nullptr, 0);
@@ -102,6 +110,24 @@ inline int LogonFn(const char *, void **token, taz_v1_ErrorCode *code,
 
 } // namespace taz_run_as_test_detail
 
+// Makes taz_win32_at_least answer as NT major.minor; clears on scope exit.
+// RUN_AS of a named user is refused before 6.1, which is also what a
+// forced-fallbacks build reports, so rows that expect a logon pin 6.1.
+class ScopedVersion
+{
+  public:
+    ScopedVersion(int major, int minor)
+    {
+        taz_win32_set_version_for_tests(major, minor);
+    }
+    ~ScopedVersion()
+    {
+        taz_win32_set_version_for_tests(-1, 0);
+    }
+    ScopedVersion(const ScopedVersion &) = delete;
+    ScopedVersion &operator=(const ScopedVersion &) = delete;
+};
+
 // Replaces taz_run_as_win32_logon wholesale: every call under
 // this scope either hands out a fresh duplicate of a fixed token or fails
 // with a fixed code/message, without touching LSA. Restores the real
@@ -114,6 +140,7 @@ class ScopedLogon
     {
         taz_run_as_test_detail::LogonSucceeds() = true;
         taz_run_as_test_detail::LogonToken() = token;
+        taz_run_as_test_detail::LogonCalls() = 0;
         taz_run_as_win32_set_logon_for_tests(&taz_run_as_test_detail::LogonFn);
     }
     // Every logon under this scope fails with code/message.
@@ -122,6 +149,7 @@ class ScopedLogon
         taz_run_as_test_detail::LogonSucceeds() = false;
         taz_run_as_test_detail::LogonCode() = code;
         taz_run_as_test_detail::LogonMessage() = message;
+        taz_run_as_test_detail::LogonCalls() = 0;
         taz_run_as_win32_set_logon_for_tests(&taz_run_as_test_detail::LogonFn);
     }
     ~ScopedLogon()
@@ -130,6 +158,12 @@ class ScopedLogon
     }
     ScopedLogon(const ScopedLogon &) = delete;
     ScopedLogon &operator=(const ScopedLogon &) = delete;
+
+    // Logons attempted since the newest ScopedLogon was set up.
+    static int calls()
+    {
+        return taz_run_as_test_detail::LogonCalls();
+    }
 };
 
 #endif /* _WIN32 */

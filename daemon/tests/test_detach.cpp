@@ -766,6 +766,7 @@ TEST_F(FileHandlerTest, DetachRunsAsTheConnectionRunAsIdentityOnWindows)
     {
         GTEST_SKIP() << reason;
     }
+    const ScopedAsUserProcs as_user_procs;
 
     char system_root[1024];
     const DWORD system_root_len = GetEnvironmentVariableA(

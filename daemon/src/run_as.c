@@ -14,8 +14,13 @@
 #include <windows.h>
 
 #include "taz/run_as_win32.h"
+#include "taz/win32_compat.h"
 
 #define TAZ_RUN_AS_DEFAULT_PASSWD_PATH ""
+
+/* Windows 7, the oldest release RUN_AS of another user works on. */
+static const DWORD WIN7_MAJOR = 6U;
+static const DWORD WIN7_MINOR = 1U;
 #endif
 
 /* -1 means "no override, use the real answer"; the test seam forces 0 or 1
@@ -139,6 +144,16 @@ int taz_run_as_resolve(const char *name, taz_run_as_identity_t *out,
 #else
     {
         void *token = NULL;
+
+        /* Before Windows 7 only the daemon's own identity is supported;
+         * refuse before anything talks to LSA. */
+        if (!taz_win32_at_least(WIN7_MAJOR, WIN7_MINOR))
+        {
+            *code = taz_v1_ErrorCode_ERROR_CODE_NOT_SUPPORTED;
+            (void)snprintf(message, message_size,
+                           "RUN_AS of another user needs Windows 7 or later");
+            return -1;
+        }
 
         if (taz_run_as_win32_logon(name, &token, code, message, message_size) !=
             0)
