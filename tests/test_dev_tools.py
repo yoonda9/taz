@@ -4135,12 +4135,11 @@ ImageOptionalHeader {
 Import {
   Name: KERNEL32.dll
   ImportLookupTableRVA: 0x4DEF8
-  Symbol: AcquireSRWLockExclusive (0)
   Symbol: CloseHandle (0)
 }
 Import {
   Name: msvcrt.dll
-  Symbol: _snwprintf_s (0)
+  Symbol: _snwprintf (0)
 }
 Import {
   Name: PSAPI.DLL
@@ -4153,11 +4152,28 @@ LoadConfig [
 """
 
 
+_TAZD_NINE = frozenset(
+    {
+        "AcquireSRWLockExclusive",
+        "ReleaseSRWLockExclusive",
+        "K32GetProcessMemoryInfo",
+        "QueryFullProcessImageNameW",
+        "CompareStringOrdinal",
+        "NeedCurrentDirectoryForExePathW",
+        "InitializeProcThreadAttributeList",
+        "UpdateProcThreadAttribute",
+        "DeleteProcThreadAttributeList",
+    }
+)
+
+
 def _readobj(
     machine: str = "I386",
     os_ver: tuple[str, str] = ("5", "0"),
     subsystem_ver: tuple[str, str] | None = None,
     extra_dll: str = "",
+    flags: str | None = None,
+    extra_symbol: str = "",
 ) -> str:
     sub = subsystem_ver or os_ver
     text = _READOBJ_I686.replace(
@@ -4167,6 +4183,12 @@ def _readobj(
         text = text.replace(
             f"Major{kind}Version: 5", f"Major{kind}Version: {major}"
         ).replace(f"Minor{kind}Version: 0", f"Minor{kind}Version: {minor}")
+    if flags is None:
+        flags = "0x8160" if machine == "AMD64" else "0x8140"
+    text = text.replace("[ (0x8140)", f"[ ({flags})")
+    if extra_symbol:
+        kernel32 = "  Symbol: CloseHandle (0)\n"
+        text = text.replace(kernel32, f"{kernel32}  Symbol: {extra_symbol} (0)\n")
     if extra_dll:
         text += f"Import {{\n  Name: {extra_dll}\n}}\n"
     return text
@@ -4196,7 +4218,10 @@ def test_pe_imported_dlls_lowercases_regular_and_delay_imports() -> None:
 
 def _judge(text: str, arch: str = "i686") -> list[str]:
     errors: list[str] = dev.judge_pe(
-        dev.pe_header_fields(text), dev.pe_imported_dlls(text), arch
+        dev.pe_header_fields(text),
+        dev.pe_imported_dlls(text),
+        dev.pe_imported_functions(text),
+        arch,
     )
     return errors
 
@@ -4233,6 +4258,92 @@ def test_judge_pe_wants_5_2_for_x86_64() -> None:
     text = _readobj(machine="AMD64", os_ver=("5", "2"))
     assert _judge(text, "x86_64") == []
     assert _judge(text, "i686")  # 5.2 is wrong for i686
+
+
+_DELAY_IMPORT = """\
+DelayImport {
+  Name: KERNEL32.dll
+  Attributes: 0x1
+  Import {
+    Symbol: CompareStringOrdinal (0)
+    Address: 0x140001000
+  }
+}
+"""
+
+
+def test_tazd_legacy_imports_are_the_nine_with_a_reason_each() -> None:
+    assert set(dev.TAZD_LEGACY_IMPORTS) == _TAZD_NINE
+    assert all(dev.TAZD_LEGACY_IMPORTS.values())
+
+
+def test_pe_imported_functions_reads_regular_and_delay_imports() -> None:
+    assert dev.pe_imported_functions(_READOBJ_I686 + _DELAY_IMPORT) == {
+        "CloseHandle",
+        "_snwprintf",
+        "GetProcessMemoryInfo",
+        "CompareStringOrdinal",
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_TAZD_NINE))
+def test_judge_pe_names_each_post_xp_import(name: str) -> None:
+    (error,) = _judge(_readobj(extra_symbol=name))
+    assert error == f"imports {name}: {dev.TAZD_LEGACY_IMPORTS[name]}"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GetTickCount64",  # in LIBUV_LEGACY_IMPORTS
+        "CancelIoEx",
+        "InitOnceExecuteOnce",
+        "_snwprintf_s",  # XP's msvcrt.dll lacks it
+        "QueryFullProcessImageNameA",  # ANSI twin of one of the nine
+        "GetFinalPathNameByHandleA",  # ANSI twin of a libuv name
+        "K32GetModuleFileNameExW",  # any K32* name
+        "K32EnumProcesses",
+    ],
+)
+def test_judge_pe_rejects_other_post_xp_imports(name: str) -> None:
+    (error,) = _judge(_readobj(extra_symbol=name))
+    assert error.startswith(f"imports {name}: ")
+
+
+@pytest.mark.parametrize(
+    "name", ["CreateFileA", "GetModuleHandleA", "LoadLibraryExA", "SetEntriesInAclA"]
+)
+def test_judge_pe_accepts_xp_era_ansi_imports(name: str) -> None:
+    # ANSI functions both exes import today: only post-XP W names have
+    # a denied twin.
+    assert _judge(_readobj(extra_symbol=name)) == []
+
+
+def test_judge_pe_rejects_a_delay_imported_post_xp_function() -> None:
+    (error,) = _judge(_readobj() + _DELAY_IMPORT)
+    assert error.startswith("imports CompareStringOrdinal: ")
+
+
+@pytest.mark.parametrize("flags", ["0x8040", "0x8160"])
+def test_judge_pe_wants_the_exact_i686_dllcharacteristics(flags: str) -> None:
+    assert _judge(_readobj(flags=flags)) == [
+        f"DllCharacteristics is {flags}, expected 0x8140"
+    ]
+
+
+def test_judge_pe_wants_0x8160_on_x86_64() -> None:
+    text = _readobj(machine="AMD64", os_ver=("5", "2"), flags="0x8140")
+    assert _judge(text, "x86_64") == ["DllCharacteristics is 0x8140, expected 0x8160"]
+
+
+def test_judge_pe_fails_without_the_dllcharacteristics_field() -> None:
+    text = _readobj().replace("  Characteristics [ (0x8140)\n", "")
+    assert _judge(text) == ["DllCharacteristics is None, expected 0x8140"]
+
+
+def test_judge_pe_fails_when_no_function_name_was_read() -> None:
+    text = _readobj().replace("Symbol:", "Sym:")
+    assert _judge(text) == ["no imported function names: import table not read"]
 
 
 def test_judge_pe_fails_when_the_import_table_was_not_read() -> None:
@@ -4275,12 +4386,24 @@ def test_cmd_verify_static_checks_the_pe_for_a_mingw_preset(
     out = capsys.readouterr().out
     assert "stamp: os 5.0 subsystem 5.0 machine IMAGE_FILE_MACHINE_I386" in out
     assert "static link verified" in out
+    assert "dllcharacteristics: 0x8140" in out
+    assert "post-XP imports: none" in out
     # The parsers only see what these options print: without --coff-imports
     # the DLL set would be empty.
     (cmd,) = calls
     assert cmd[0] == str(tmp_path / "tc" / "bin" / "llvm-readobj")
     assert {"--file-headers", "--coff-imports", "--coff-load-config"} <= set(cmd)
     assert cmd[-1] == str(tmp_path / "tazd.exe")
+
+
+def test_cmd_verify_static_names_a_post_xp_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    text = _readobj(extra_symbol="AcquireSRWLockExclusive")
+    _patch_mingw_verify(tmp_path, monkeypatch, text)
+    with pytest.raises(SystemExit, match="imports AcquireSRWLockExclusive: "):
+        dev.cmd_verify_static("mingw-i686-release")
+    assert "post-XP imports: ['AcquireSRWLockExclusive']" in capsys.readouterr().out
 
 
 def test_cmd_verify_static_judges_x86_64_as_x86_64(

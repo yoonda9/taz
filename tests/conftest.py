@@ -129,6 +129,26 @@ def daemon_binary(request: pytest.FixtureRequest) -> Path:
     return path
 
 
+def forced_fallbacks_from_version(output: str) -> bool:
+    """True iff ``tazd --version`` output names a forced-fallbacks build (a
+    test build that takes every Windows XP fallback on a modern host)."""
+    return "legacy fallbacks: forced" in output.splitlines()
+
+
+@pytest.fixture(scope="session")
+def daemon_forced_fallbacks(daemon_binary: Path) -> bool:
+    """Whether the daemon under test is a forced-fallbacks build, asked of
+    the binary itself so that no run has to say so."""
+    result = subprocess.run(
+        [str(daemon_binary), "--version"],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    return forced_fallbacks_from_version(result.stdout)
+
+
 @dataclasses.dataclass
 class Daemon:
     """A running ``tazd`` subprocess listening on ``port``.

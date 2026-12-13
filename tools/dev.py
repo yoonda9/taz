@@ -4366,6 +4366,47 @@ _PE_VERSION_KEYS = (
 _PE_FIELD_RE = re.compile(r"^\s+(\w+): (\S+)")
 _PE_CHARACTERISTICS_RE = re.compile(r"^\s+Characteristics \[ \((0x[0-9A-Fa-f]+)\)")
 _PE_IMPORT_NAME_RE = re.compile(r"^\s+Name: (\S+)")
+_PE_IMPORT_SYMBOL_RE = re.compile(r"^\s+Symbol: ([^\s(]+) \(\d+\)")
+
+# Functions Windows XP's DLLs lack: tazd.exe must reach each through a run-time
+# lookup or an XP-era replacement, or XP refuses to load it.
+TAZD_LEGACY_IMPORTS: dict[str, str] = {
+    "AcquireSRWLockExclusive": "Vista SRW lock; use a critical section",
+    "ReleaseSRWLockExclusive": "Vista SRW lock; use a critical section",
+    "K32GetProcessMemoryInfo": (
+        "Windows 7 kernel32 export; build with PSAPI_VERSION=1 and link psapi"
+    ),
+    "QueryFullProcessImageNameW": "added in Vista; look it up at run time",
+    "CompareStringOrdinal": "added in Vista; look it up at run time",
+    "NeedCurrentDirectoryForExePathW": (
+        "added in Vista (2003 on x64); look it up at run time"
+    ),
+    "InitializeProcThreadAttributeList": "added in Vista; look it up at run time",
+    "UpdateProcThreadAttribute": "added in Vista; look it up at run time",
+    "DeleteProcThreadAttributeList": "added in Vista; look it up at run time",
+}
+
+
+def tazd_post_xp_import(name: str) -> str | None:
+    """Why importing `name` keeps tazd.exe from loading on XP, or None.
+
+    The nine above, every post-XP function the libuv check knows, the ANSI
+    twin of any of their W functions, and every K32* name (Windows 7 moved
+    psapi's functions into kernel32 under that prefix).
+    """
+    if (reason := TAZD_LEGACY_IMPORTS.get(name)) is not None:
+        return reason
+    known = TAZD_LEGACY_IMPORTS.keys() | LIBUV_LEGACY_IMPORTS
+    if name in known or (name.endswith("A") and f"{name[:-1]}W" in known):
+        return "not exported on Windows XP"
+    if name.startswith("K32"):
+        return "Windows 7 kernel32 export; build with PSAPI_VERSION=1 and link psapi"
+    return None
+
+
+# What lld sets for each arch: TERMINAL_SERVER_AWARE, NX_COMPAT, DYNAMIC_BASE,
+# and HIGH_ENTROPY_VA on x86_64. Anything else means a link flag changed.
+MINGW_PE_DLLCHARACTERISTICS = {"i686": "0x8140", "x86_64": "0x8160"}
 
 
 def pe_header_fields(text: str) -> dict[str, str]:
@@ -4412,17 +4453,41 @@ def pe_imported_dlls(text: str) -> set[str]:
     return dlls
 
 
+def pe_imported_functions(text: str) -> set[str]:
+    """Function names from `llvm-readobj --coff-imports` (regular + delay)."""
+    return {
+        m.group(1)
+        for line in text.splitlines()
+        if (m := _PE_IMPORT_SYMBOL_RE.match(line))
+    }
+
+
 # Every mingw tazd.exe imports these; their absence means the import table was
 # not read (an `llvm-readobj` option or output format changed), so the DLL
 # check below would pass having checked nothing.
 PE_ALWAYS_IMPORTED: frozenset[str] = frozenset({"kernel32.dll", "msvcrt.dll"})
 
 
-def judge_pe(fields: dict[str, str], dlls: set[str], arch: str) -> list[str]:
+def judge_pe(
+    fields: dict[str, str], dlls: set[str], functions: set[str], arch: str
+) -> list[str]:
     """Errors for a mingw tazd.exe's header and import set; empty when it passes."""
     errors: list[str] = []
     if missing := sorted(PE_ALWAYS_IMPORTED - dlls):
         errors.append(f"no import of {', '.join(missing)}: import table not read")
+    elif not functions:
+        errors.append("no imported function names: import table not read")
+    errors.extend(
+        f"imports {name}: {reason}"
+        for name in sorted(functions)
+        if (reason := tazd_post_xp_import(name)) is not None
+    )
+    flags, want_flags = (
+        fields.get("DllCharacteristics"),
+        MINGW_PE_DLLCHARACTERISTICS[arch],
+    )
+    if flags != want_flags:
+        errors.append(f"DllCharacteristics is {flags}, expected {want_flags}")
     want_machine = MINGW_PE_MACHINE[arch]
     if fields.get("Machine") != want_machine:
         errors.append(f"machine is {fields.get('Machine')}, expected {want_machine}")
@@ -4455,6 +4520,7 @@ def _verify_static_pe(binary: Path, arch: str) -> None:
     ).stdout
     fields = pe_header_fields(text)
     dlls = pe_imported_dlls(text)
+    functions = pe_imported_functions(text)
     major, minor = MINGW_PE_STAMP[arch]
     print(
         f"stamp: os {fields.get('MajorOperatingSystemVersion')}."
@@ -4465,10 +4531,13 @@ def _verify_static_pe(binary: Path, arch: str) -> None:
     )
     print(
         f"dllcharacteristics: {fields.get('DllCharacteristics')} "
+        f"(want {MINGW_PE_DLLCHARACTERISTICS[arch]}) "
         f"loadconfig size: {fields.get('LoadConfigSize')}"
     )
     print(f"dependencies: {sorted(dlls)}")
-    if errors := judge_pe(fields, dlls, arch):
+    legacy = sorted(name for name in functions if tazd_post_xp_import(name))
+    print(f"post-XP imports: {legacy or 'none'}")
+    if errors := judge_pe(fields, dlls, functions, arch):
         sys.exit("error: " + "; ".join(errors))
 
 

@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Generator, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,13 @@ from taz.v1 import (
     process_pb2,
 )
 
-from tests.conftest import Daemon, _check_exit, _launch, process_is_system
+from tests.conftest import (
+    Daemon,
+    _check_exit,
+    _launch,
+    forced_fallbacks_from_version,
+    process_is_system,
+)
 
 _PROCESS_OPCODES = {
     common_pb2.OPCODE_PROCESS_LIST,
@@ -276,6 +283,38 @@ def spawn_helper() -> Generator[
         deadline = time.monotonic() + 5
         while not _process_gone(pid) and time.monotonic() < deadline:
             time.sleep(0.05)
+
+
+@pytest.mark.parametrize(
+    ("output", "forced"),
+    [
+        ("tazd 0.1.0 (abc1234)\n", False),
+        ("tazd 0.1.0 (abc1234)\nlegacy fallbacks: forced\n", True),
+        ("tazd 0.1.0 (abc1234)\r\nlegacy fallbacks: forced\r\n", True),
+        ("tazd 0.1.0 (legacy fallbacks: forced)\n", False),
+    ],
+)
+def test_forced_fallbacks_are_read_from_their_own_version_line(
+    output: str, forced: bool
+) -> None:
+    assert forced_fallbacks_from_version(output) is forced
+
+
+def test_named_run_as_is_only_attempted_for_a_forced_daemon() -> None:
+    calls: list[str] = []
+    assert _named_run_as_allowed(False, lambda: calls.append("run_as")) is True
+    assert calls == []
+
+    def refuse() -> None:
+        raise TazError(
+            common_pb2.ERROR_CODE_NOT_SUPPORTED,
+            "RUN_AS of another user needs Windows 7 or later",
+        )
+
+    assert _named_run_as_allowed(True, refuse) is False
+    # Forced expectations against a daemon that does switch user must fail.
+    with pytest.raises(pytest.fail.Exception):
+        _named_run_as_allowed(True, lambda: "someone")
 
 
 class TestPing:
@@ -647,6 +686,22 @@ _PRIVILEGED_ONLY = pytest.mark.skipif(
 )
 
 
+def _named_run_as_allowed(forced: bool, attempt: Callable[[], object]) -> bool:
+    """Whether a row may go on to use a named user.
+
+    A forced-fallbacks daemon reports Windows XP, where RUN_AS of another
+    user is refused: ``attempt`` must then raise that refusal, and the row
+    returns (it passes; a skip would fail the SYSTEM lane).
+    """
+    if not forced:
+        return True
+    with pytest.raises(TazError) as exc_info:
+        attempt()
+    assert exc_info.value.code == common_pb2.ERROR_CODE_NOT_SUPPORTED
+    assert "Windows 7" in exc_info.value.message
+    return False
+
+
 def _ran_as(whoami_output: bytes, user: str) -> bool:
     """True iff whoami.exe's ``DOMAIN\\user`` output names ``user``."""
     return whoami_output.decode().strip().lower().endswith(f"\\{user.lower()}")
@@ -910,7 +965,9 @@ class TestRunAs:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_qualified_names_run_as_and_as_user(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         if sys.platform != "win32":
             return  # unreachable at runtime; gives mypy the platform narrowing
@@ -928,8 +985,17 @@ class TestRunAs:
                 winreg.QueryValueEx(key, "ProfilesDirectory")[0]
             )
 
+        names = (f"{computer}\\{user}", f".\\{user}")
+        if daemon_forced_fallbacks:
+            for name in names:
+                _named_run_as_allowed(True, partial(taz_client.run_as, name))
+                _named_run_as_allowed(
+                    True, partial(taz_client.command.exec, _WHOAMI, as_user=name)
+                )
+            return
+
         try:
-            for name in (f"{computer}\\{user}", f".\\{user}"):
+            for name in names:
                 assert taz_client.run_as(name).lower().endswith(user.lower())
                 assert _ran_as(taz_client.command.exec(_WHOAMI).stdout, user), name
                 env = taz_client.command.exec(_CMD, args=["/c", "set"]).stdout.decode()
@@ -948,7 +1014,11 @@ class TestRunAs:
             taz_client.run_as("")
 
     @pytest.mark.system
-    def test_demo_timeout_run_as_and_log(self, taz_client: TazClient) -> None:
+    def test_demo_timeout_run_as_and_log(
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
+    ) -> None:
         taz_client.timeout(5000)
         if sys.platform != "win32" and os.geteuid() == 0:
             import pwd
@@ -960,15 +1030,18 @@ class TestRunAs:
             assert taz_client.run_as("") == pwd.getpwuid(os.geteuid()).pw_name
         elif _DAEMON_IS_SYSTEM:
             target_user = _test_user()
-            assert taz_client.run_as(target_user) == target_user
-            result = taz_client.command.exec(_WHOAMI)
-            assert (
-                result.stdout.decode()
-                .strip()
-                .lower()
-                .endswith(f"\\{target_user.lower()}")
-            )
-            assert taz_client.run_as("") == "NT AUTHORITY\\SYSTEM"
+            if _named_run_as_allowed(
+                daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+            ):
+                assert taz_client.run_as(target_user) == target_user
+                result = taz_client.command.exec(_WHOAMI)
+                assert (
+                    result.stdout.decode()
+                    .strip()
+                    .lower()
+                    .endswith(f"\\{target_user.lower()}")
+                )
+                assert taz_client.run_as("") == "NT AUTHORITY\\SYSTEM"
         result = taz_client.command.exec(PY, args=_py("print('demo')"))
         assert result.exit_code == 0
         entries = taz_client.log(lines=10)
@@ -977,12 +1050,18 @@ class TestRunAs:
     @pytest.mark.system
     @_PRIVILEGED_ONLY
     def test_privileged_pipelined_run_as_applies_before_the_next_request(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         # Requests written together, without waiting for the RUN_AS reply
         # (the protocol allows pipelining): each must see the identity every
         # RUN_AS before it set, in send order.
         target_user = _privileged_target_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         probe, probe_args = _identity_probe()
         run_as_op = common_pb2.OPCODE_RUN_AS
         exec_op = common_pb2.OPCODE_COMMAND_EXEC
@@ -1031,9 +1110,15 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_run_as_switches_and_resets_command_exec_identity(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         assert taz_client.run_as(target_user) == target_user
         result = taz_client.command.exec(_WHOAMI)
         assert (
@@ -1047,9 +1132,17 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_per_call_as_user_overrides_connection_identity(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks,
+            lambda: taz_client.command.exec(_WHOAMI, as_user=target_user),
+        ):
+            return
 
         def whoami() -> str:
             result = taz_client.command.exec(_WHOAMI)
@@ -1076,9 +1169,16 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_detach_runs_as_the_connection_identity_or_as_user(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
 
         def detached_output(**kwargs: Any) -> bytes:
             task = taz_client.task.detach(taz_client.command.exec, _WHOAMI, **kwargs)
@@ -1127,9 +1227,15 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_child_sees_target_username_and_userprofile(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         try:
             assert taz_client.run_as(target_user) == target_user
             result = taz_client.command.exec(_WHOAMI)
@@ -1161,9 +1267,16 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_timeout_and_output_cap_on_the_as_user_path(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks,
+            lambda: taz_client.command.exec(_WHOAMI, as_user=target_user),
+        ):
+            return
         start = time.monotonic()
         result = taz_client.command.exec(
             _PING,
@@ -1184,8 +1297,17 @@ class TestRunAsSystem:
 
     @pytest.mark.system
     @_SYSTEM_ONLY
-    def test_system_timeout_kills_the_grandchild(self, taz_client: TazClient) -> None:
+    def test_system_timeout_kills_the_grandchild(
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
+    ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks,
+            lambda: taz_client.command.exec(_WHOAMI, as_user=target_user),
+        ):
+            return
         # Watched while the exec runs: the row proves something only if a
         # grandchild ping.exe really ran as the target before the kill.
         seen: dict[int, psutil.Process] = {}
@@ -1232,9 +1354,16 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_unknown_user_returns_not_found_and_nodomain_is_defined(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks,
+            lambda: taz_client.run_as("definitely-no-such-user"),
+        ):
+            return
         with pytest.raises(TazError) as exc_info:
             taz_client.run_as("definitely-no-such-user")
         assert exc_info.value.code == common_pb2.ERROR_CODE_NOT_FOUND
@@ -1255,11 +1384,18 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_no_handle_leak_across_run_as_spawns(
-        self, taz_client: TazClient, daemon: Daemon
+        self,
+        taz_client: TazClient,
+        daemon: Daemon,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         if sys.platform != "win32":
             return  # unreachable at runtime; gives mypy the platform narrowing
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         proc = psutil.Process(daemon.pid)
         ping = ["-n", "31", "127.0.0.1"]
 
@@ -1302,11 +1438,18 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_no_handle_leak_across_failed_and_replaced_run_as(
-        self, taz_client: TazClient, daemon: Daemon
+        self,
+        taz_client: TazClient,
+        daemon: Daemon,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         if sys.platform != "win32":
             return  # unreachable at runtime; gives mypy the platform narrowing
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         proc = psutil.Process(daemon.pid)
 
         def run_as_paths() -> None:
@@ -1335,6 +1478,20 @@ class TestRunAsSystem:
 
     @pytest.mark.system
     @_SYSTEM_ONLY
+    def test_system_empty_user_reset_works_with_or_without_named_run_as(
+        self, taz_client: TazClient, daemon_forced_fallbacks: bool
+    ) -> None:
+        target_user = _test_user()
+        if _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            assert taz_client.run_as(target_user) == target_user
+        assert taz_client.run_as("") == "NT AUTHORITY\\SYSTEM"
+        result = taz_client.command.exec(_WHOAMI)
+        assert result.stdout.decode().strip().lower() == "nt authority\\system"
+
+    @pytest.mark.system
+    @_SYSTEM_ONLY
     def test_system_capabilities_advertise_run_as(self, taz_client: TazClient) -> None:
         ops = set(taz_client.capabilities().operations)
         assert common_pb2.OPCODE_RUN_AS in ops
@@ -1342,13 +1499,19 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_run_as_child_can_initialise_user32(
-        self, taz_client: TazClient
+        self,
+        taz_client: TazClient,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         # A child started for another user from session 0 dies at start-up
         # with STATUS_DLL_INIT_FAILED when user32 cannot open the window
         # station or desktop it is given. WinForms' UserInteractive reads the
         # window station through user32.
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         script = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "[Environment]::UserName; "
@@ -1376,9 +1539,16 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_run_as_still_allows_system_only_file_stat(
-        self, taz_client: TazClient, daemon_binary: Path
+        self,
+        taz_client: TazClient,
+        daemon_binary: Path,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         # The row's premise: SYSTEM can stat the file and the target cannot,
         # so a successful stat under RUN_AS can only mean the daemon kept its
         # own identity. cmd's `if exist` reads the file's attributes, as a
@@ -1404,11 +1574,18 @@ class TestRunAsSystem:
     @pytest.mark.system
     @_SYSTEM_ONLY
     def test_system_connection_close_with_identity_leaves_no_token(
-        self, taz_client: TazClient, daemon: Daemon
+        self,
+        taz_client: TazClient,
+        daemon: Daemon,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         if sys.platform != "win32":
             return  # unreachable at runtime; gives mypy the platform narrowing
         target_user = _test_user()
+        if not _named_run_as_allowed(
+            daemon_forced_fallbacks, lambda: taz_client.run_as(target_user)
+        ):
+            return
         proc = psutil.Process(daemon.pid)
         # The first few RUN_AS logons grow the daemon's worker pool and the
         # LSA client state once; warm them up so the baseline is steady.
@@ -2272,6 +2449,7 @@ class TestProcessOps:
         taz_client: TazClient,
         spawn_helper: Callable[..., tuple[subprocess.Popen[bytes], int]],
         tmp_path: Path,
+        daemon_forced_fallbacks: bool,
     ) -> None:
         scratch = tmp_path / "held-open.bin"
         scratch.write_bytes(b"")
@@ -2286,7 +2464,10 @@ class TestProcessOps:
 
         info = taz_client.process.info(pid)
         assert info.pid == pid
-        assert "time.sleep" in info.command_line
+        if daemon_forced_fallbacks:
+            assert info.command_line == ""
+        else:
+            assert "time.sleep" in info.command_line
         assert info.name == ref.name()
         assert abs(info.start_time - int(ref.create_time())) <= 1
         expected_users = {ref.username()}
@@ -2382,7 +2563,12 @@ class TestProcessOps:
         ops = set(taz_client.capabilities().operations)
         assert ops >= _PROCESS_OPCODES
 
-    def test_demo_list_and_info(self, taz_client: TazClient, daemon: Daemon) -> None:
+    def test_demo_list_and_info(
+        self,
+        taz_client: TazClient,
+        daemon: Daemon,
+        daemon_forced_fallbacks: bool,
+    ) -> None:
         entries = taz_client.process.list()
         lines = [f"PID {p.pid}: {p.name} ({p.state})" for p in entries]
         for line in lines:
@@ -2391,7 +2577,10 @@ class TestProcessOps:
 
         command_line = taz_client.process.info(pid=daemon.proc.pid).command_line
         print(command_line)
-        assert "tazd" in command_line
+        if daemon_forced_fallbacks:
+            assert command_line == ""
+        else:
+            assert "tazd" in command_line
 
     @pytest.mark.skipif(
         sys.platform == "win32", reason="SIGUSR1 does not exist on Windows"
