@@ -30,6 +30,9 @@
 
 #include "helpers.h"
 #include "taz/exec.h"
+#ifdef _WIN32
+#include "taz/win32_compat.h"
+#endif
 
 namespace
 {
@@ -2438,7 +2441,8 @@ TEST_F(ExecWin32SeamTest, ClearedOverrideFollowsTheRealVersionCheck)
     // Independent oracle that holds on any host, including a real pre-Win8
     // boot: without a compat manifest the shim caps the reported version at
     // 6.2, which still answers "8 or newer" correctly.
-    EXPECT_EQ(pre, !IsWindows8OrGreater());
+    // A forced-fallbacks build reports Windows XP instead of the host.
+    EXPECT_EQ(pre, taz_win32_fallbacks_forced() || !IsWindows8OrGreater());
 }
 
 TEST_F(ExecWin32SeamTest, OverrideIsNotSticky)

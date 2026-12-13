@@ -27,6 +27,16 @@ set_property(CACHE TAZ_SANITIZER PROPERTY STRINGS none address thread)
 option(TAZ_STATIC_ANALYSIS "Enable the compiler's static analyzer" OFF)
 # Selected by the linux-coverage preset (GCC/Clang gcov instrumentation).
 option(TAZ_COVERAGE "Instrument first-party code for coverage" OFF)
+# Selected by the windows-forced-legacy-debug preset: tazd reports Windows XP
+# and finds no post-XP function, so every fallback runs on a modern host.
+option(TAZ_DAEMON_FORCED_FALLBACKS
+       "Force tazd's own XP-era fallbacks (Windows only)" OFF)
+if(TAZ_DAEMON_FORCED_FALLBACKS AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    # A forced tazd reports Windows XP on every host: a test build, never one
+    # to ship.
+    message(
+        FATAL_ERROR "TAZ_DAEMON_FORCED_FALLBACKS needs CMAKE_BUILD_TYPE=Debug")
+endif()
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -275,6 +285,12 @@ else()
     set(TAZ_PLATFORM_SRC src/platform_posix.c)
 endif()
 
+# The Windows version check and run-time lookups behind taz/win32_compat.h.
+set(TAZ_WIN32_COMPAT_SRC "")
+if(WIN32)
+    set(TAZ_WIN32_COMPAT_SRC src/platform/win32_compat.c)
+endif()
+
 # The S4U logon module behind taz/run_as_win32.h: Windows-only, built into
 # taz_core (not just tazd) so test_run_as_win32.cpp can link it, the same
 # way TAZ_PROCESS_SRC above does for process_win32.c. Empty on POSIX, where
@@ -326,6 +342,7 @@ add_library(
     ${TAZ_PROCESS_SRC}
     ${TAZ_PLATFORM_SRC}
     ${TAZ_RUN_AS_WIN32_SRC}
+    ${TAZ_WIN32_COMPAT_SRC}
     ${CMAKE_CURRENT_BINARY_DIR}/build_info.c)
 target_include_directories(taz_core PUBLIC include)
 # Stop <windows.h> from including the old <winsock.h>, which clashes with the
@@ -344,6 +361,10 @@ if(WIN32)
     # LsaConnectUntrusted/LsaLookupAuthenticationPackage/LsaLogonUser & co.
     # (run_as_win32.c's S4U logon) live in the secur32 import library.
     target_link_libraries(taz_core PRIVATE secur32)
+    if(TAZ_DAEMON_FORCED_FALLBACKS)
+        target_compile_definitions(taz_core
+                                   PRIVATE TAZ_DAEMON_FORCED_FALLBACKS=1)
+    endif()
 endif()
 # taz_warnings is PRIVATE so C-only flags (-Wstrict-prototypes) do not leak
 # to the C++ GoogleTest target that links taz_core.

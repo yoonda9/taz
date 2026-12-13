@@ -1,0 +1,174 @@
+#include "taz/win32_compat.h"
+
+#include <string.h>
+
+typedef LONG(WINAPI *rtl_get_version_fn_t)(PRTL_OSVERSIONINFOW);
+
+/* What a forced-fallbacks build claims to run on: Windows XP. */
+static const DWORD FORCED_MAJOR = 5U;
+static const DWORD FORCED_MINOR = 1U;
+
+/* Vista, the first with PROCESS_QUERY_LIMITED_INFORMATION. */
+static const DWORD VISTA_MAJOR = 6U;
+static const DWORD VISTA_MINOR = 0U;
+
+/* A negative major means no override. */
+static int g_version_major = -1;
+static int g_version_minor = 0;
+
+typedef enum
+{
+    PROC_REAL, /* Zero, so the array below starts here. */
+    PROC_MISSING,
+    PROC_PRESENT
+} proc_override_t;
+
+static proc_override_t g_proc_override[TAZ_WIN32_PROC_COUNT];
+
+/* A cache slot is NULL until looked up, then the function or &g_absent. The
+ * union moves between the two pointer kinds without a cast C does not allow. */
+typedef union
+{
+    PVOID object;
+    FARPROC function;
+} proc_slot_t;
+
+static PVOID volatile g_proc_cache[TAZ_WIN32_PROC_COUNT];
+static char g_absent;
+
+static const char *const PROC_NAMES[TAZ_WIN32_PROC_COUNT] = {
+    [TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W] = "QueryFullProcessImageNameW",
+    [TAZ_WIN32_COMPARE_STRING_ORDINAL] = "CompareStringOrdinal",
+    [TAZ_WIN32_NEED_CURRENT_DIRECTORY_FOR_EXE_PATH_W] =
+        "NeedCurrentDirectoryForExePathW",
+    [TAZ_WIN32_INITIALIZE_PROC_THREAD_ATTRIBUTE_LIST] =
+        "InitializeProcThreadAttributeList",
+    [TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE] = "UpdateProcThreadAttribute",
+    [TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST] =
+        "DeleteProcThreadAttributeList",
+};
+
+bool taz_win32_fallbacks_forced(void)
+{
+#ifdef TAZ_DAEMON_FORCED_FALLBACKS
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* RtlGetVersion's answer; false if it cannot be had. */
+static bool kernel_version(DWORD *major, DWORD *minor)
+{
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == NULL)
+    {
+        return false;
+    }
+    rtl_get_version_fn_t rtl_get_version =
+        (rtl_get_version_fn_t)GetProcAddress(ntdll, "RtlGetVersion");
+    if (rtl_get_version == NULL)
+    {
+        return false;
+    }
+
+    RTL_OSVERSIONINFOW info;
+    (void)memset(&info, 0, sizeof(info));
+    info.dwOSVersionInfoSize = sizeof(info);
+    if (rtl_get_version(&info) != 0)
+    {
+        return false;
+    }
+    *major = info.dwMajorVersion;
+    *minor = info.dwMinorVersion;
+    return true;
+}
+
+bool taz_win32_at_least(DWORD major, DWORD minor)
+{
+    DWORD have_major = FORCED_MAJOR;
+    DWORD have_minor = FORCED_MINOR;
+    if (g_version_major >= 0)
+    {
+        have_major = (DWORD)g_version_major;
+        have_minor = (DWORD)g_version_minor;
+    }
+    /* A compile-time answer, constant in any one build. */
+    /* cppcheck-suppress knownConditionTrueFalse */
+    else if (!taz_win32_fallbacks_forced() &&
+             !kernel_version(&have_major, &have_minor))
+    {
+        return true;
+    }
+    if (have_major != major)
+    {
+        return have_major > major;
+    }
+    return have_minor >= minor;
+}
+
+FARPROC taz_win32_proc(taz_win32_proc_id_t id)
+{
+    if (id < 0 || id >= TAZ_WIN32_PROC_COUNT)
+    {
+        return NULL;
+    }
+    if (g_proc_override[id] == PROC_MISSING ||
+        /* cppcheck-suppress knownConditionTrueFalse */
+        (g_proc_override[id] == PROC_REAL && taz_win32_fallbacks_forced()))
+    {
+        return NULL;
+    }
+
+    /* Two threads may both look it up; they find the same function, so which
+     * one publishes does not matter. */
+    proc_slot_t slot;
+    slot.object =
+        InterlockedCompareExchangePointer(&g_proc_cache[id], NULL, NULL);
+    if (slot.object == NULL)
+    {
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        slot.function =
+            kernel32 != NULL ? GetProcAddress(kernel32, PROC_NAMES[id]) : NULL;
+        if (slot.function == NULL)
+        {
+            slot.object = &g_absent;
+        }
+        (void)InterlockedCompareExchangePointer(&g_proc_cache[id], slot.object,
+                                                NULL);
+    }
+    if (slot.object == &g_absent)
+    {
+        return NULL;
+    }
+    return slot.function;
+}
+
+DWORD taz_win32_process_query_access(int need_vm_read)
+{
+    if (taz_win32_at_least(VISTA_MAJOR, VISTA_MINOR))
+    {
+        return PROCESS_QUERY_LIMITED_INFORMATION;
+    }
+    return PROCESS_QUERY_INFORMATION | (need_vm_read ? PROCESS_VM_READ : 0U);
+}
+
+void taz_win32_set_version_for_tests(int major, int minor)
+{
+    g_version_major = major;
+    g_version_minor = minor;
+}
+
+void taz_win32_set_missing_for_tests(taz_win32_proc_id_t id, int state)
+{
+    if (id < 0 || id >= TAZ_WIN32_PROC_COUNT)
+    {
+        return;
+    }
+    proc_override_t override = PROC_REAL;
+    if (state >= 0)
+    {
+        override = state != 0 ? PROC_MISSING : PROC_PRESENT;
+    }
+    g_proc_override[id] = override;
+}

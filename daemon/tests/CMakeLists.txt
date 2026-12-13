@@ -49,6 +49,7 @@ add_executable(
     test_run_as.cpp
     test_run_as_name.cpp
     test_run_as_win32.cpp
+    test_win32_compat.cpp
     test_error.cpp
     test_response.cpp
     test_exec.cpp
@@ -84,3 +85,17 @@ add_dependencies(taz_tests taz_test_sleeper taz_test_grandchild
                  taz_test_treeparent taz_test_exiter)
 
 gtest_discover_tests(taz_tests)
+
+# --version names a forced-fallbacks build, and only that one.
+if(WIN32)
+    add_test(NAME taz_version_marker COMMAND tazd --version)
+    if(TAZ_DAEMON_FORCED_FALLBACKS)
+        set_tests_properties(
+            taz_version_marker PROPERTIES PASS_REGULAR_EXPRESSION
+                                          "legacy fallbacks: forced")
+    else()
+        set_tests_properties(
+            taz_version_marker PROPERTIES FAIL_REGULAR_EXPRESSION
+                                          "legacy fallbacks")
+    endif()
+endif()

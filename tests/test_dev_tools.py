@@ -541,7 +541,20 @@ def test_cmake_presets_list_the_legacy_presets_in_every_section() -> None:
     configure = {p["name"]: p for p in presets["configurePresets"]}
     for name in ("windows-legacy-debug", "windows-forced-legacy-debug"):
         assert configure[name]["inherits"] == "windows-base"
-        assert configure[name]["cacheVariables"] == {"CMAKE_BUILD_TYPE": "Debug"}
+    assert configure["windows-legacy-debug"]["cacheVariables"] == {
+        "CMAKE_BUILD_TYPE": "Debug"
+    }
+    # Only the forced preset forces tazd's own fallbacks, besides libuv's.
+    assert configure["windows-forced-legacy-debug"]["cacheVariables"] == {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TAZ_DAEMON_FORCED_FALLBACKS": "ON",
+    }
+    forcing = [
+        p["name"]
+        for p in presets["configurePresets"]
+        if "TAZ_DAEMON_FORCED_FALLBACKS" in p.get("cacheVariables", {})
+    ]
+    assert forcing == ["windows-forced-legacy-debug"]
 
 
 def test_host_profiles_for_musl_is_a_standalone_complete_profile() -> None:
@@ -4464,6 +4477,9 @@ def test_smoke_prebuilt_verdict() -> None:
     assert "unexpected" in (v("tazd 0.1.0 (06c7be2) x", "0.1.0", "06c7be2") or "")
     # too short to trust a prefix match
     assert v("tazd 0.1.0 (06c)", "0.1.0", "06c7be2") is not None
+    # A forced-fallbacks build adds a second line: never a prebuilt to pass.
+    forced = "tazd 0.1.0 (06c7be2)\nlegacy fallbacks: forced\n"
+    assert "unexpected" in (v(forced, "0.1.0", "06c7be2") or "")
 
 
 def _fake_exe(

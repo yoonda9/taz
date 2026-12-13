@@ -11,6 +11,9 @@
 #include "taz/restart_args.h"
 #include "taz/server.h"
 #include "taz/shutdown.h"
+#ifdef _WIN32
+#include "taz/win32_compat.h"
+#endif
 
 #define TAZ_PORT_MAX      65535
 #define TAZ_STRTOL_DEC    10
@@ -40,6 +43,13 @@ int main(int argc, char *argv[])
         if (strcmp(argv[i], "--version") == 0)
         {
             (void)printf("tazd %s (%s)\n", taz_build_version(), taz_build_id());
+#ifdef _WIN32
+            /* The test suite reads this line to know what to expect. */
+            if (taz_win32_fallbacks_forced())
+            {
+                (void)printf("legacy fallbacks: forced\n");
+            }
+#endif
             return EXIT_SUCCESS;
         }
         if (strcmp(argv[i], "--host") == 0)

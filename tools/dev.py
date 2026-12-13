@@ -4684,6 +4684,9 @@ def git_short_head() -> str:
 def smoke_prebuilt_verdict(output: str, version: str, head: str) -> str | None:
     """None when `output` is `tazd <version> (<head>)`, else why it is not.
 
+    A forced-fallbacks build prints a second line and fails here: it reports
+    Windows XP on every host, so it is never a binary to ship.
+
     The hash compares by prefix (both at least 7 characters) because
     `--short` lengthens on ambiguity; a different hash is a stale binary.
     """

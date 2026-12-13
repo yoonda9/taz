@@ -211,11 +211,8 @@ extern "C"
     void taz_exec_set_assign_job_for_tests(taz_exec_assign_job_fn_t fn);
 
     /* True on a pre-Windows-8 kernel (major.minor < 6.2), where nested Job
-     * Objects are unsupported. Returns the taz_exec_set_pre_win8_for_tests
-     * override when one is set; otherwise asks ntdll's RtlGetVersion, which
-     * reports the kernel's real version (GetVersionEx/VerifyVersionInfo are
-     * manifest-shimmed and lie on Windows 8.1+ without a compat manifest).
-     * Returns false if the version cannot be read. */
+     * Objects are unsupported: !taz_win32_at_least(6, 2), so false if the
+     * version cannot be read. */
     bool taz_exec_win32_is_pre_win8(void);
 
     /* The uv_process_options_t.flags taz_exec_start spawns with:
@@ -224,7 +221,8 @@ extern "C"
     unsigned int taz_exec_win32_spawn_flags(void);
 
     /* Test-only: 1 forces "pre-Windows-8", 0 forces "Windows 8+", -1 clears
-     * the override so the real version check runs again. Not synchronised;
+     * the override. It is taz_win32_set_version_for_tests (6.1, 6.2, clear),
+     * so it moves every version check, not only this one. Not synchronised;
      * call it from the loop thread before taz_exec_start. */
     void taz_exec_set_pre_win8_for_tests(int state);
 #endif

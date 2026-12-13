@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include "taz/cmdline.h"
+#include "taz/win32_compat.h"
 #else
 #include <signal.h>
 #endif
@@ -1018,49 +1019,13 @@ static int create_job_object(HANDLE *out_job)
     return 0;
 }
 
-/* -1 = run the real version check, 0/1 = forced Windows 8+/pre-Windows-8. */
-static int g_pre_win8_override = -1;
-
 /* Windows 8 is NT 6.2: anything older cannot nest Job Objects. */
-static const DWORD PRE_WIN8_MAJOR = 6U;
-static const DWORD PRE_WIN8_MINOR = 2U;
-
-typedef LONG(WINAPI *rtl_get_version_fn_t)(PRTL_OSVERSIONINFOW);
+static const DWORD WIN8_MAJOR = 6U;
+static const DWORD WIN8_MINOR = 2U;
 
 bool taz_exec_win32_is_pre_win8(void)
 {
-    if (g_pre_win8_override >= 0)
-    {
-        return g_pre_win8_override != 0;
-    }
-
-    /* RtlGetVersion rather than GetVersionEx/VerifyVersionInfo: those are
-     * manifest-shimmed and report 6.2 on Windows 8.1+ unless the exe carries
-     * a compat manifest, while RtlGetVersion states the kernel's truth. */
-    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-    if (ntdll == NULL)
-    {
-        return false;
-    }
-    rtl_get_version_fn_t rtl_get_version =
-        (rtl_get_version_fn_t)GetProcAddress(ntdll, "RtlGetVersion");
-    if (rtl_get_version == NULL)
-    {
-        return false;
-    }
-
-    RTL_OSVERSIONINFOW info;
-    (void)memset(&info, 0, sizeof(info));
-    info.dwOSVersionInfoSize = sizeof(info);
-    if (rtl_get_version(&info) != 0)
-    {
-        return false;
-    }
-    if (info.dwMajorVersion != PRE_WIN8_MAJOR)
-    {
-        return info.dwMajorVersion < PRE_WIN8_MAJOR;
-    }
-    return info.dwMinorVersion < PRE_WIN8_MINOR;
+    return (bool)!taz_win32_at_least(WIN8_MAJOR, WIN8_MINOR);
 }
 
 unsigned int taz_exec_win32_spawn_flags(void)
@@ -1075,7 +1040,14 @@ unsigned int taz_exec_win32_spawn_flags(void)
 
 void taz_exec_set_pre_win8_for_tests(int state)
 {
-    g_pre_win8_override = state;
+    if (state < 0)
+    {
+        taz_win32_set_version_for_tests(-1, 0);
+        return;
+    }
+    /* Pre-Windows-8 means Windows 7 (6.1): everything else stays native. */
+    const int minor = (int)WIN8_MINOR - (state != 0 ? 1 : 0);
+    taz_win32_set_version_for_tests((int)WIN8_MAJOR, minor);
 }
 #endif
 

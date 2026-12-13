@@ -166,9 +166,12 @@
     {
       "name": "windows-forced-legacy-debug",
       "displayName": "Windows Debug (static CRT, libuv legacy_fallbacks + force_legacy)",
-      "description": "tazd against libuv built with legacy_fallbacks=True and force_legacy=True",
+      "description": "tazd against libuv built with legacy_fallbacks=True and force_legacy=True, with tazd's own fallbacks forced too",
       "inherits": "windows-base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "TAZ_DAEMON_FORCED_FALLBACKS": "ON"
+      }
     },
     {
       "name": "windows-release",
