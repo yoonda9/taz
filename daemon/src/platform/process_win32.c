@@ -15,6 +15,7 @@
 
 #include "taz/error.h"
 #include "taz/fsutil.h"
+#include "taz/win32_compat.h"
 
 /* The process uptimes below subtract a start time from time(NULL), whose
  * time_t is 32-bit (ending in 2038) on i686 msvcrt unless the C flags define
@@ -46,6 +47,10 @@ _Static_assert(sizeof(time_t) == 8U, "time_t must be 64-bit on Windows");
 /* A FILETIME / GetProcessTimes tick is 100 ns; taz_process_sample_t's
  * cpu_time_ns is nanoseconds. */
 #define TAZ_WIN32_FILETIME_UNIT_NS 100U
+/* Windows 8.1, the first with NtQueryInformationProcess's command-line
+ * information class. */
+#define TAZ_WIN32_CMDLINE_NT_MAJOR 6U
+#define TAZ_WIN32_CMDLINE_NT_MINOR 3U
 
 /* Heap-owned copy of a process snapshot: the enumeration base for process
  * listing. */
@@ -271,7 +276,7 @@ static void win32_fill_entry_usage(HANDLE h_process, taz_process_entry_t *entry)
     PROCESS_MEMORY_COUNTERS mem_info;
 
     mem_info.cb = sizeof(mem_info);
-    if (K32GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
+    if (GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
     {
         entry->memory_bytes = mem_info.WorkingSetSize;
     }
@@ -350,6 +355,7 @@ int taz_process_enumerate(const char *filter, taz_process_list_t *out,
     }
 
     /* Open each process and fill in the entry data. */
+    const DWORD access = taz_win32_process_query_access(1);
     for (i = 0U; i < snapshot.count; i++)
     {
         HANDLE h_process = NULL;
@@ -367,8 +373,8 @@ int taz_process_enumerate(const char *filter, taz_process_list_t *out,
         /* OpenProcess fails ACCESS_DENIED on protected/system processes
          * (e.g. pid 4 "System") -- list the entry with blanks rather than
          * dropping it. */
-        h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
-                                snapshot.entries[i].th32ProcessID);
+        h_process =
+            OpenProcess(access, FALSE, snapshot.entries[i].th32ProcessID);
         if (h_process != NULL)
         {
             win32_fill_entry_usage(h_process, &proc_entry);
@@ -453,6 +459,12 @@ static char *win32_get_command_line(HANDLE h_process)
     int cmdline_len_mbc;
     char *result;
 
+    if (!taz_win32_at_least(TAZ_WIN32_CMDLINE_NT_MAJOR,
+                            TAZ_WIN32_CMDLINE_NT_MINOR))
+    {
+        return NULL;
+    }
+
     h_ntdll = GetModuleHandleA("ntdll.dll");
     if (h_ntdll == NULL)
     {
@@ -530,21 +542,20 @@ static char *win32_get_command_line(HANDLE h_process)
     return result;
 }
 
-/* Resolves a process's name for PROCESS_INFO: the basename of
- * QueryFullProcessImageNameW first, falling back to the Toolhelp snapshot's
- * szExeFile only when that fails (e.g. pid 4 "System", which has no image
+/* Resolves a process's name for PROCESS_INFO: the basename of its image path
+ * first, falling back to the Toolhelp snapshot's szExeFile only when that
+ * fails (e.g. pid 4 "System", which has no image
  * path). Best-effort: out_name is left untouched if neither source works. */
 static void win32_resolve_process_name(HANDLE h_process, DWORD pid,
                                        char *out_name, size_t out_size)
 {
     WCHAR path[TAZ_WIN32_PATH_BUFFER_SIZE];
-    DWORD path_len = TAZ_WIN32_PATH_BUFFER_SIZE;
     HANDLE h_snapshot;
     PROCESSENTRY32W entry;
     int found_entry = 0;
 
-    if (QueryFullProcessImageNameW(h_process, 0, path, &path_len) &&
-        path_len > 0)
+    if (taz_win32_process_image_path(h_process, path,
+                                     TAZ_WIN32_PATH_BUFFER_SIZE) > 0U)
     {
         WCHAR *base = wcsrchr(path, L'\\');
         WCHAR *name_start = (base != NULL) ? base + 1 : path;
@@ -589,7 +600,7 @@ int taz_process_start_key(uint32_t pid, uint64_t *out_key)
     FILETIME user_time;
     uint64_t key = 0U;
 
-    h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    h_process = OpenProcess(taz_win32_process_query_access(0), FALSE, pid);
     if (h_process == NULL)
     {
         return 0;
@@ -634,7 +645,7 @@ int taz_process_inspect(uint32_t pid, taz_process_detail_t *out,
      * WaitForSingleObject liveness check below; without it the call fails
      * with WAIT_FAILED instead of reporting whether the process has
      * exited, silently defeating that check. */
-    h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+    h_process = OpenProcess(taz_win32_process_query_access(1) | SYNCHRONIZE,
                             FALSE, pid);
     if (h_process == NULL)
     {
@@ -680,7 +691,7 @@ int taz_process_inspect(uint32_t pid, taz_process_detail_t *out,
 
     /* Get memory info. */
     mem_info.cb = sizeof(mem_info);
-    if (K32GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
+    if (GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
     {
         out->info.memory_bytes = mem_info.WorkingSetSize;
     }
@@ -757,9 +768,9 @@ int taz_process_kill(uint32_t pid, int32_t signal, taz_v1_ErrorCode *code,
 
     (void)signal; /* Signal numbers don't apply on Windows. */
 
-    /* PROCESS_QUERY_LIMITED_INFORMATION is what GetProcessId needs. */
+    /* The query right is what GetProcessId needs. */
     h_process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE |
-                                PROCESS_QUERY_LIMITED_INFORMATION,
+                                taz_win32_process_query_access(0),
                             FALSE, pid);
     if (h_process == NULL)
     {
@@ -842,7 +853,7 @@ int taz_process_watch_open(uint32_t pid, int use_pidfd, taz_process_watch_t *w,
     w->pid = pid;
     w->exit_fd = -1;
 
-    h_process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE,
+    h_process = OpenProcess(taz_win32_process_query_access(1) | SYNCHRONIZE,
                             FALSE, pid);
     if (h_process == NULL)
     {
@@ -939,7 +950,7 @@ int taz_process_watch_sample(
         PROCESS_MEMORY_COUNTERS mem_info;
 
         mem_info.cb = sizeof(mem_info);
-        if (K32GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
+        if (GetProcessMemoryInfo(h_process, &mem_info, sizeof(mem_info)))
         {
             out->info.memory_bytes = mem_info.WorkingSetSize;
         }

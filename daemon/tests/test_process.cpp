@@ -16,6 +16,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+#include "taz/win32_compat.h"
 #else
 #include <csignal>
 #include <fstream>
@@ -856,7 +858,15 @@ TEST_F(FileHandlerTest, ProcessInfoSelfReturnsRealDetail)
 
     EXPECT_EQ(info.pid, SelfPid());
     EXPECT_EQ(std::string(info.name), ExpectedSelfName());
-    EXPECT_NE(command_line.find("taz_tests"), std::string::npos);
+#ifdef _WIN32
+    // A forced-fallbacks build runs as XP, which cannot read command lines.
+    const bool has_command_line = !taz_win32_fallbacks_forced();
+#else
+    const bool has_command_line = true;
+#endif
+    EXPECT_EQ(command_line.find("taz_tests") != std::string::npos,
+              has_command_line)
+        << command_line;
     EXPECT_GE(start_time, (before >= 60U) ? (before - 60U) : 0U);
     EXPECT_LE(start_time, after);
 

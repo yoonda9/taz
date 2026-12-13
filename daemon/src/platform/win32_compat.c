@@ -2,6 +2,10 @@
 
 #include <string.h>
 
+#include <psapi.h>
+
+typedef BOOL(WINAPI *query_full_process_image_name_fn_t)(HANDLE, DWORD, LPWSTR,
+                                                         PDWORD);
 typedef LONG(WINAPI *rtl_get_version_fn_t)(PRTL_OSVERSIONINFOW);
 
 /* What a forced-fallbacks build claims to run on: Windows XP. */
@@ -151,6 +155,24 @@ DWORD taz_win32_process_query_access(int need_vm_read)
         return PROCESS_QUERY_LIMITED_INFORMATION;
     }
     return PROCESS_QUERY_INFORMATION | (need_vm_read ? PROCESS_VM_READ : 0U);
+}
+
+DWORD taz_win32_process_image_path(HANDLE process, WCHAR *path, DWORD size)
+{
+    query_full_process_image_name_fn_t query_full_image_name =
+        (query_full_process_image_name_fn_t)taz_win32_proc(
+            TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W);
+    if (query_full_image_name != NULL)
+    {
+        DWORD length = size;
+        return query_full_image_name(process, 0U, path, &length) ? length : 0U;
+    }
+
+    /* A path cut short comes back as size or size - 1 characters, by
+     * Windows version, and its last part is not the name. An exact fit
+     * looks the same and is given up too. */
+    DWORD length = GetModuleFileNameExW(process, NULL, path, size);
+    return length + 1U < size ? length : 0U;
 }
 
 void taz_win32_set_version_for_tests(int major, int minor)

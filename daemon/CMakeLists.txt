@@ -361,6 +361,11 @@ if(WIN32)
     # LsaConnectUntrusted/LsaLookupAuthenticationPackage/LsaLogonUser & co.
     # (run_as_win32.c's S4U logon) live in the secur32 import library.
     target_link_libraries(taz_core PRIVATE secur32)
+    # GetProcessMemoryInfo and GetModuleFileNameExW (process_win32.c,
+    # win32_compat.c) live in the psapi import library. PSAPI_VERSION=1 keeps
+    # them out of kernel32's K32 names, which Windows before 7 lacks.
+    target_link_libraries(taz_core PRIVATE psapi)
+    target_compile_definitions(taz_core PRIVATE PSAPI_VERSION=1)
     if(TAZ_DAEMON_FORCED_FALLBACKS)
         target_compile_definitions(taz_core
                                    PRIVATE TAZ_DAEMON_FORCED_FALLBACKS=1)

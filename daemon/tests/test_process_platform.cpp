@@ -22,6 +22,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+
+#include "taz/win32_compat.h"
 #else
 #include <cerrno>
 
@@ -814,5 +816,178 @@ TEST(ProcessWatchZombie, SampleReportsExitedWithZombieState)
     EXPECT_EQ(waitpid(child, &status, 0), child);
 }
 #endif // !_WIN32
+
+#ifdef _WIN32
+// --- XP-era fallbacks, run on this host through the test overrides ----------
+
+class ProcessWin32FallbackTest : public ProcessSpawnTest
+{
+  protected:
+    void TearDown() override
+    {
+        taz_win32_set_version_for_tests(-1, 0);
+        taz_win32_set_missing_for_tests(
+            TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W, -1);
+        ProcessSpawnTest::TearDown();
+    }
+};
+
+std::wstring ImagePathOfSelf()
+{
+    wchar_t path[2048];
+    const DWORD length =
+        taz_win32_process_image_path(GetCurrentProcess(), path, 2048U);
+    return std::wstring(path, length);
+}
+
+TEST_F(ProcessWin32FallbackTest, ImagePathComesFromPsapiWithoutQueryFull)
+{
+    const std::wstring suffix = L"\\taz_tests.exe";
+
+    for (const int missing : {0, 1})
+    {
+        SCOPED_TRACE(missing);
+        taz_win32_set_missing_for_tests(
+            TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W, missing);
+        const std::wstring path = ImagePathOfSelf();
+        ASSERT_GT(path.size(), suffix.size());
+        EXPECT_EQ(path.substr(path.size() - suffix.size()), suffix);
+    }
+}
+
+TEST_F(ProcessWin32FallbackTest, InspectAndSampleNameSelfWithoutQueryFull)
+{
+    taz_win32_set_missing_for_tests(TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W,
+                                    1);
+    taz_v1_ErrorCode code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *detail = nullptr;
+
+    ASSERT_EQ(taz_process_inspect(SelfPid(), Detail(), &code, &detail), 0);
+    EXPECT_EQ(Detail()->info.name, ExpectedSelfName());
+
+    taz_process_watch_t watch{};
+    taz_process_sample_t sample{};
+    ASSERT_EQ(taz_process_watch_open(SelfPid(), 0, &watch, &code, &detail), 0);
+    ASSERT_EQ(taz_process_watch_sample(&watch, &sample, &code, &detail), 0);
+    EXPECT_EQ(sample.info.name, ExpectedSelfName());
+    taz_process_watch_close(&watch);
+}
+
+// Before Vista the full query right replaces the limited one; a modern host
+// grants it for the caller's own processes, so every operation still works.
+TEST_F(ProcessWin32FallbackTest, PreVistaAccessRightsServeEveryOperation)
+{
+    uv_process_t process{};
+    SpawnOutcome outcome;
+    const uint32_t pid = SpawnSleeper(Loop(), &process, &outcome);
+    ASSERT_NE(pid, 0U);
+    taz_win32_set_version_for_tests(5, 1);
+
+    taz_v1_ErrorCode code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *detail = nullptr;
+    taz_process_list_t list{};
+    ASSERT_EQ(taz_process_enumerate("", &list, &code, &detail), 0);
+    bool found = false;
+    for (size_t i = 0U; i < list.count; i++)
+    {
+        if (list.entries[i].pid == pid)
+        {
+            found = true;
+            EXPECT_GT(list.entries[i].memory_bytes, 0ULL);
+            EXPECT_NE(list.entries[i].user[0], '\0');
+        }
+    }
+    EXPECT_TRUE(found);
+    taz_process_list_free(&list);
+
+    uint64_t key = 0U;
+    EXPECT_EQ(taz_process_start_key(pid, &key), 1);
+
+    ASSERT_EQ(taz_process_inspect(pid, Detail(), &code, &detail), 0);
+    EXPECT_GT(Detail()->info.memory_bytes, 0ULL);
+    EXPECT_NE(Detail()->info.user[0], '\0');
+
+    taz_process_watch_t watch{};
+    taz_process_sample_t sample{};
+    ASSERT_EQ(taz_process_watch_open(pid, 0, &watch, &code, &detail), 0);
+    ASSERT_EQ(taz_process_watch_sample(&watch, &sample, &code, &detail), 0);
+    EXPECT_EQ(sample.state, TAZ_PROCESS_SAMPLE_LIVE);
+    EXPECT_GT(sample.info.memory_bytes, 0ULL);
+    taz_process_watch_close(&watch);
+
+    EXPECT_EQ(taz_process_kill(pid, 0, &code, &detail), 0);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+    EXPECT_TRUE(outcome.called);
+
+    uv_close(reinterpret_cast<uv_handle_t *>(&process), nullptr);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+}
+
+// The psapi path through a handle opened with the pre-Vista rights, as
+// inspect and sample open one; a buffer too short for the path gives no
+// path rather than a fragment whose last part is not the name.
+TEST_F(ProcessWin32FallbackTest, ImagePathFromPsapiThroughAPreVistaHandle)
+{
+    uv_process_t process{};
+    SpawnOutcome outcome;
+    const uint32_t pid = SpawnSleeper(Loop(), &process, &outcome);
+    ASSERT_NE(pid, 0U);
+    taz_win32_set_version_for_tests(5, 1);
+    taz_win32_set_missing_for_tests(TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W,
+                                    1);
+    EXPECT_EQ(taz_win32_process_query_access(1),
+              static_cast<DWORD>(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ));
+
+    HANDLE handle = OpenProcess(taz_win32_process_query_access(1), FALSE,
+                                static_cast<DWORD>(pid));
+    EXPECT_NE(handle, nullptr);
+    if (handle != nullptr)
+    {
+        const std::wstring suffix = L"\\taz_test_sleeper.exe";
+        wchar_t path[2048];
+        const DWORD length = taz_win32_process_image_path(handle, path, 2048U);
+        const std::wstring whole(path, length);
+        EXPECT_GT(whole.size(), suffix.size());
+        if (whole.size() > suffix.size())
+        {
+            EXPECT_EQ(whole.substr(whole.size() - suffix.size()), suffix);
+        }
+        if (length > 0U)
+        {
+            EXPECT_EQ(taz_win32_process_image_path(handle, path, length), 0U);
+            EXPECT_EQ(taz_win32_process_image_path(handle, path, 8U), 0U);
+            EXPECT_EQ(taz_win32_process_image_path(handle, path, length + 2U),
+                      length);
+        }
+        (void)CloseHandle(handle);
+    }
+
+    taz_v1_ErrorCode code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *detail = nullptr;
+    EXPECT_EQ(taz_process_kill(pid, 0, &code, &detail), 0);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+    EXPECT_TRUE(outcome.called);
+
+    uv_close(reinterpret_cast<uv_handle_t *>(&process), nullptr);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+}
+
+TEST_F(ProcessWin32FallbackTest, CommandLineIsEmptyBeforeWindows81)
+{
+    taz_v1_ErrorCode code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *detail = nullptr;
+
+    taz_win32_set_version_for_tests(6, 2);
+    ASSERT_EQ(taz_process_inspect(SelfPid(), Detail(), &code, &detail), 0);
+    ASSERT_NE(Detail()->command_line, nullptr);
+    EXPECT_STREQ(Detail()->command_line, "");
+    taz_process_detail_free(Detail());
+
+    taz_win32_set_version_for_tests(6, 3);
+    ASSERT_EQ(taz_process_inspect(SelfPid(), Detail(), &code, &detail), 0);
+    ASSERT_NE(Detail()->command_line, nullptr);
+    EXPECT_NE(std::strstr(Detail()->command_line, "taz_tests"), nullptr);
+}
+#endif // _WIN32
 
 } // namespace

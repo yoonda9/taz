@@ -15,9 +15,15 @@ static uv_async_t g_stop_async;
  * uv_async_send: checking the flag and then sending is not atomic on its
  * own, and a control event's thread that read 0 just before the close
  * would otherwise send to a closing handle (a libuv assert) or, after
- * uv_loop_close, to a dead completion port (uv_fatal_error). */
+ * uv_loop_close, to a dead completion port (uv_fatal_error).
+ *
+ * A critical section because Windows XP has no SRW locks.
+ * taz_platform_init_signals initializes it before registering the handler,
+ * and nothing deletes it: the handler stays registered and may still run
+ * after taz_platform_close_signals. */
 static int g_stopping = 0;
-static SRWLOCK g_stop_lock = SRWLOCK_INIT;
+static CRITICAL_SECTION g_stop_lock;
+static int g_stop_lock_ready = 0; /* Loop thread only. */
 
 /* 1 from taz_platform_init_signals until taz_platform_close_signals. A
  * unit test may drive taz_server_shutdown (and so
@@ -30,12 +36,12 @@ static int g_initialized = 0;
 static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
 {
     (void)ctrl_type;
-    AcquireSRWLockExclusive(&g_stop_lock);
+    EnterCriticalSection(&g_stop_lock);
     if (!g_stopping)
     {
         (void)uv_async_send(&g_stop_async);
     }
-    ReleaseSRWLockExclusive(&g_stop_lock);
+    LeaveCriticalSection(&g_stop_lock);
     return TRUE;
 }
 
@@ -48,9 +54,14 @@ static void on_stop_async(uv_async_t *handle)
 void taz_platform_init_signals(uv_loop_t *loop)
 {
     (void)uv_async_init(loop, &g_stop_async, on_stop_async);
-    AcquireSRWLockExclusive(&g_stop_lock);
+    if (!g_stop_lock_ready)
+    {
+        InitializeCriticalSection(&g_stop_lock);
+        g_stop_lock_ready = 1;
+    }
+    EnterCriticalSection(&g_stop_lock);
     g_stopping = 0;
-    ReleaseSRWLockExclusive(&g_stop_lock);
+    LeaveCriticalSection(&g_stop_lock);
     /* A process created with CREATE_NEW_PROCESS_GROUP (as a RESTART
      * successor is) starts with CTRL_C ignored; the daemon handles it. */
     (void)SetConsoleCtrlHandler(NULL, FALSE);
@@ -73,9 +84,9 @@ void taz_platform_close_signals(void)
     {
         return;
     }
-    AcquireSRWLockExclusive(&g_stop_lock);
+    EnterCriticalSection(&g_stop_lock);
     g_stopping = 1;
-    ReleaseSRWLockExclusive(&g_stop_lock);
+    LeaveCriticalSection(&g_stop_lock);
     if (!uv_is_closing((uv_handle_t *)&g_stop_async))
     {
         uv_close((uv_handle_t *)&g_stop_async, NULL);

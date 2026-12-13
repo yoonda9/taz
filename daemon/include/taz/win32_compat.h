@@ -51,6 +51,13 @@ extern "C"
      * the image path needs it there). */
     DWORD taz_win32_process_query_access(int need_vm_read);
 
+    /* The path of process's executable, written to path with at most size
+     * UTF-16 units: QueryFullProcessImageNameW, or psapi's
+     * GetModuleFileNameExW where that is missing (which needs
+     * PROCESS_QUERY_INFORMATION and PROCESS_VM_READ). Returns the length, or
+     * 0 if the path cannot be had whole. Safe from any thread. */
+    DWORD taz_win32_process_image_path(HANDLE process, WCHAR *path, DWORD size);
+
     /* Test-only: makes taz_win32_at_least answer as NT major.minor, in a
      * forced-fallbacks build too; a negative major clears. Not synchronised;
      * call it from the loop thread. */

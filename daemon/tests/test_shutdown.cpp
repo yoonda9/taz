@@ -527,4 +527,21 @@ TEST(Shutdown, PlatformSignalsInitAndCloseOnWindows)
     ASSERT_EQ(uv_loop_close(&loop), 0);
 }
 
+// The signals can be opened again after a close: the second round reuses
+// the lock the first one initialized.
+TEST(Shutdown, PlatformSignalsReopenAfterCloseOnWindows)
+{
+    for (int round = 0; round < 2; round++)
+    {
+        SCOPED_TRACE(round);
+        uv_loop_t loop{};
+        ASSERT_EQ(uv_loop_init(&loop), 0);
+
+        taz_platform_init_signals(&loop);
+        taz_platform_close_signals();
+        ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
+        ASSERT_EQ(uv_loop_close(&loop), 0);
+    }
+}
+
 #endif // _WIN32
