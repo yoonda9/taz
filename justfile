@@ -153,7 +153,7 @@ smoke-prebuilt preset:
 # Windows: run every suite against a mingw preset's tree cross-built on Linux (the
 # VM after `just win --with-build`, and CI's windows runner); no build dependency.
 # Every stage runs under a time limit, then it fails if any stage did.
-# Flags: --libuv stock,legacy,forced (default legacy), --timeout S (the SYSTEM lane)
+# Flags: --libuv stock,legacy,forced (default legacy,forced), --timeout S (the SYSTEM lane)
 test-prebuilt preset *flags:
     {{ dev }} test-prebuilt {{ preset }} {{ flags }}
 

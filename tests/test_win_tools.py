@@ -333,7 +333,7 @@ def test_cmd_run_copies_after_the_push_and_before_the_recipe(
     ("args", "libuv"),
     [
         (["smoke-prebuilt", PRESET], ()),
-        (["test-prebuilt", PRESET], ("legacy",)),
+        (["test-prebuilt", PRESET], ("legacy", "forced")),
         (
             ["test-prebuilt", PRESET, "--libuv", "stock,legacy,forced"],
             ("stock", "legacy", "forced"),
@@ -371,7 +371,7 @@ def test_cmd_run_refuses_a_stale_runner_the_recipe_needs(
     capsys: pytest.CaptureFixture[str],
     tmp_path: Path,
 ) -> None:
-    tree = _make_tree(build_root, libuv=["legacy"])
+    tree = _make_tree(build_root, libuv=["legacy", "forced"])
     (tree / "libuv-test/legacy/build/.taz-source").write_text("deadbeef clean\n")
     monkeypatch.setattr(win, "cmd_up", lambda _c: pytest.fail("no VM call expected"))
     args = ["test-prebuilt", PRESET]

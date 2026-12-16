@@ -1217,7 +1217,7 @@ def build_tree_files(
 
 
 # test-prebuilt's libuv variants when --libuv is not given (CI's set).
-TEST_PREBUILT_LIBUV_DEFAULT = ("legacy",)
+TEST_PREBUILT_LIBUV_DEFAULT = ("legacy", "forced")
 
 
 def with_build_libuv(args: Sequence[str]) -> tuple[str, ...]:

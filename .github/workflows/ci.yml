@@ -19,6 +19,9 @@ name: CI
 # The legacy Windows binaries (mingw, XP-capable) are cross-built on Linux by
 # windows-legacy-build and tested on Windows by windows-legacy-test, which
 # uploads taz-windows-x86 / taz-windows-x64-legacy only if every suite passed.
+# Both run libuv's suite twice, with its fallbacks on (legacy) and forced on
+# (forced); the `forced` Windows entry runs tazd's and libuv's forced build on
+# MSVC.
 on:
   push:
   workflow_dispatch:
@@ -470,7 +473,9 @@ jobs:
   windows:
     name: ${{ matrix.name }}
     runs-on: windows-2025
-    timeout-minutes: 20
+    # The forced entry runs four suites (about 14 min on a warm VM) and carries
+    # its own limit; every other entry keeps 20.
+    timeout-minutes: ${{ matrix.timeout || 20 }}
     strategy:
       fail-fast: false
       matrix:
@@ -486,6 +491,11 @@ jobs:
             checks: [release]
             conan-preset: windows-release
             mise-tools: uv just prek cmake ninja
+          - name: Windows forced legacy (tazd and libuv fallbacks)
+            checks: [forced]
+            conan-preset: windows-forced-legacy-debug
+            mise-tools: uv just prek cmake ninja
+            timeout: 40
     env:
       TAZ_CI_CONAN_PRESET: ${{ matrix.conan-preset }}
     steps:
@@ -608,6 +618,37 @@ jobs:
       - id: release-verify-imports
         if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
         run: just verify-imports windows-release
+
+      # The fallbacks tazd and libuv carry for XP, forced on in a build that
+      # runs on this modern runner: every suite must pass with them in use.
+      - id: forced-build
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'forced') }}
+        run: just build windows-forced-legacy-debug
+
+      - if: ${{ !cancelled() && steps.forced-build.outcome == 'success' && contains(matrix.checks, 'forced') }}
+        run: just test-c windows-forced-legacy-debug
+
+      - if: ${{ !cancelled() && steps.forced-build.outcome == 'success' && contains(matrix.checks, 'forced') }}
+        run: just test-py --daemon daemon/build/windows-forced-legacy-debug/tazd.exe
+
+      - if: ${{ !cancelled() && steps.forced-build.outcome == 'success' && contains(matrix.checks, 'forced') }}
+        run: just preset=windows-forced-legacy-debug test-py-system --daemon daemon/build/windows-forced-legacy-debug/tazd.exe --timeout 420
+
+      # libuv's own suite with its XP fallbacks forced; it accepts the same
+      # tests as the mingw forced runs.
+      - id: forced-libuv
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'forced') }}
+        run: just libuv-test forced
+
+      # libuv's per-test output, which the step log only summarises.
+      - if: ${{ !cancelled() && steps.forced-libuv.outcome == 'failure' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-forced-libuv-test-logs
+          path: |
+            out/libuv-test/forced/*.log
+            out/libuv-test/forced/results.json
+          if-no-files-found: ignore
 
       # Only a binary that passed every check above is published.
       - id: release-bundle
@@ -736,6 +777,10 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: just libuv-test legacy --preset ${{ matrix.preset }}
 
+      - id: libuv-runner-forced
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just libuv-test forced --preset ${{ matrix.preset }}
+
       # The binaries below are statically linked (mingw-w64 runtime, libuv),
       # so their notices travel with them, copied into the build directory to
       # keep each artifact's common ancestor there.
@@ -748,7 +793,7 @@ jobs:
       # back there. Each .taz-source names the commit its binaries were built
       # from.
       - name: Upload the test set
-        if: ${{ !cancelled() && steps.libuv-runner.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.libuv-runner.outcome == 'success' && steps.libuv-runner-forced.outcome == 'success' }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ matrix.artifact }}-build
@@ -766,6 +811,9 @@ jobs:
             daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a.exe
             daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a_no_ext
             daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/.taz-source
+            daemon/build/${{ matrix.preset }}/libuv-test/forced/build/uv_run_tests_a.exe
+            daemon/build/${{ matrix.preset }}/libuv-test/forced/build/uv_run_tests_a_no_ext
+            daemon/build/${{ matrix.preset }}/libuv-test/forced/build/.taz-source
           include-hidden-files: true
           if-no-files-found: error
 
@@ -825,7 +873,7 @@ jobs:
       # The C tests, the Python suite, the SYSTEM lane and libuv's suite. The
       # lane's timeout leaves it time to print its log within the job's.
       - id: tests
-        run: just test-prebuilt ${{ matrix.preset }} --timeout 420
+        run: just test-prebuilt ${{ matrix.preset }} --libuv legacy,forced --timeout 420
 
       # libuv's per-test output, which the step log only summarises.
       - if: ${{ !cancelled() && steps.tests.outcome == 'failure' }}

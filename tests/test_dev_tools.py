@@ -5461,7 +5461,7 @@ def test_build_tree_problem_ignores_the_stamps_of_runners_not_asked_for(
     [
         ([], ()),
         (["smoke-prebuilt", _PREBUILT], ()),
-        (["test-prebuilt", _PREBUILT], ("legacy",)),
+        (["test-prebuilt", _PREBUILT], ("legacy", "forced")),
         (["test-prebuilt", _PREBUILT, "--libuv", "stock,forced"], ("stock", "forced")),
         (
             [
@@ -5716,7 +5716,7 @@ def test_test_prebuilt_takes_only_a_mingw_preset(
 @pytest.mark.parametrize(
     ("flags", "libuv", "timeout"),
     [
-        ([], ["legacy"], 900),
+        ([], ["legacy", "forced"], 900),
         (
             ["--libuv", "stock,legacy,forced", "--timeout", "420"],
             ["stock", "legacy", "forced"],
@@ -5853,8 +5853,11 @@ def test_ci_mingw_build_uploads_exactly_what_test_prebuilt_requires() -> None:
     # .taz-source is a dot-file, which the action drops by default.
     assert upload["with"]["include-hidden-files"] is True
     assert upload["with"]["if-no-files-found"] == "error"
+    assert dev.TEST_PREBUILT_LIBUV_DEFAULT == ("legacy", "forced")
+    # Both runners must have been built, or the test job finds a gap.
     assert upload["if"] == (
-        "${{ !cancelled() && steps.libuv-runner.outcome == 'success' }}"
+        "${{ !cancelled() && steps.libuv-runner.outcome == 'success'"
+        " && steps.libuv-runner-forced.outcome == 'success' }}"
     )
 
 
@@ -5876,6 +5879,10 @@ def test_ci_mingw_build_checks_every_binary_before_handing_it_on() -> None:
         "just libuv-test legacy --preset ${{ matrix.preset }}"
     )
     assert steps["libuv-runner"]["if"] == _BUILT
+    assert steps["libuv-runner-forced"]["run"] == (
+        "just libuv-test forced --preset ${{ matrix.preset }}"
+    )
+    assert steps["libuv-runner-forced"]["if"] == _BUILT
     copy = runs["cp LICENSE THIRD_PARTY_NOTICES daemon/build/${{ matrix.preset }}/"]
     assert copy["if"] == _BUILT
 
@@ -5896,7 +5903,9 @@ def test_ci_mingw_release_bundle_waits_for_every_suite() -> None:
     assert "${{ matrix.artifact }}" not in _uploads(build)
     assert test["needs"] == "windows-legacy-build"
     steps = {step["id"]: step for step in test["steps"] if "id" in step}
-    assert steps["tests"]["run"].startswith("just test-prebuilt ${{ matrix.preset }}")
+    assert steps["tests"]["run"] == (
+        "just test-prebuilt ${{ matrix.preset }} --libuv legacy,forced --timeout 420"
+    )
     assert "if" not in steps["tests"]
     # Exactly: `always() || ...` or a missing `success` would publish a binary
     # whose suites failed.
@@ -5959,6 +5968,65 @@ def test_ci_windows_release_bundle_waits_for_verify_imports() -> None:
         "steps.release-verify-imports.outcome == 'success'"
         in steps["release-bundle"]["if"]
     )
+
+
+_FORCED = "windows-forced-legacy-debug"
+_FORCED_TAZD = f"daemon/build/{_FORCED}/tazd.exe"
+
+
+def test_ci_windows_forced_entry_runs_every_suite_against_the_forced_build() -> None:
+    job = _ci_job("windows")
+    entries = {e["conan-preset"]: e for e in job["strategy"]["matrix"]["include"]}
+    forced = entries[_FORCED]
+    assert forced["checks"] == ["forced"]
+    assert forced["mise-tools"] == "uv just prek cmake ninja"
+    assert forced["timeout"] == 40
+    # The timeout is an expression; no other entry sets one, so they keep 20.
+    assert job["timeout-minutes"] == "${{ matrix.timeout || 20 }}"
+    assert [n for n, e in entries.items() if "timeout" in e] == [_FORCED]
+    # Nothing but the forced entry lists the forced check.
+    assert [e["conan-preset"] for e in entries.values() if "forced" in e["checks"]] == [
+        _FORCED
+    ]
+
+    ours = [s for s in job["steps"] if "forced" in str(s.get("if", "")) and "run" in s]
+    assert [s["run"] for s in ours] == [
+        f"just build {_FORCED}",
+        f"just test-c {_FORCED}",
+        f"just test-py --daemon {_FORCED_TAZD}",
+        f"just preset={_FORCED} test-py-system --daemon {_FORCED_TAZD} --timeout 420",
+        "just libuv-test forced",
+    ]
+    gate = "contains(matrix.checks, 'forced')"
+    for step in ours:
+        assert step["if"].startswith("${{ !cancelled() && steps.")
+        assert step["if"].endswith(f" && {gate} }}}}")
+    build = ours[0]
+    assert build["id"] == "forced-build"
+    assert "steps.deps.outcome == 'success'" in build["if"]
+    # The suites that run the built binary wait for its build; libuv-test
+    # builds its own tree.
+    for step in ours[1:4]:
+        assert "steps.forced-build.outcome == 'success'" in step["if"]
+    assert "steps.deps.outcome == 'success'" in ours[4]["if"]
+    assert ours[4]["id"] == "forced-libuv"
+    # Its per-test logs are uploaded when it fails.
+    upload = _uploads(job)["windows-forced-libuv-test-logs"]
+    assert (
+        upload["if"] == "${{ !cancelled() && steps.forced-libuv.outcome == 'failure' }}"
+    )
+    assert upload["with"]["path"].split() == [
+        "out/libuv-test/forced/*.log",
+        "out/libuv-test/forced/results.json",
+    ]
+    # Required means an ordinary job.
+    assert "continue-on-error" not in job
+    assert not [s for s in job["steps"] if "continue-on-error" in s]
+
+
+def test_ci_windows_release_bundle_ignores_the_forced_steps() -> None:
+    steps = {s["id"]: s for s in _ci_job("windows")["steps"] if "id" in s}
+    assert "forced" not in steps["release-bundle"]["if"]
 
 
 def test_ci_aarch64_runs_the_unit_tests_even_when_the_format_check_fails() -> None:
