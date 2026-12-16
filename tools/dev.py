@@ -4781,14 +4781,83 @@ def _read_imports(preset: str) -> list[PEImport]:
             check=True,
         ).stdout
         return pe_imports_readobj(text)
+    return pe_imports_dumpbin(_dumpbin(binary, "/imports"))
+
+
+# link.exe's x64 console default; raising it is a support decision, so the
+# check pins what the artifact ships today.
+MSVC_PE_STAMP = ("6", "0")
+_DUMPBIN_STAMP_RE = re.compile(
+    r"^\s+(\d+)\.(\d+) (operating system|subsystem) version\s*$"
+)
+
+# What libuv imports natively when it is built without legacy_fallbacks, each
+# with its DLL and why. A name missing from the modern build means a fallback
+# leaked into it.
+LIBUV_NATIVE_IMPORTS: dict[tuple[str, str], str] = {
+    ("kernel32.dll", "CancelIoEx"): "per-request I/O cancellation",
+    ("kernel32.dll", "CancelSynchronousIo"): "unblocking a thread stuck in I/O",
+    ("kernel32.dll", "CompareStringOrdinal"): "case-insensitive environment keys",
+    ("kernel32.dll", "CreateSymbolicLinkW"): "fs symlink",
+    ("kernel32.dll", "GetFileInformationByHandleEx"): "fs stat and fs readlink",
+    ("kernel32.dll", "GetFinalPathNameByHandleW"): "fs realpath",
+    ("kernel32.dll", "GetNamedPipeClientProcessId"): "pipe peer pid",
+    ("kernel32.dll", "GetNamedPipeServerProcessId"): "pipe peer pid",
+    ("kernel32.dll", "GetQueuedCompletionStatusEx"): "the native poller",
+    ("kernel32.dll", "InitOnceExecuteOnce"): "one-time initialisation",
+    ("kernel32.dll", "InitializeConditionVariable"): "condition variable",
+    ("kernel32.dll", "NeedCurrentDirectoryForExePathW"): "spawn search path",
+    ("kernel32.dll", "ReOpenFile"): "fs open of a directory handle",
+    ("kernel32.dll", "SetFileCompletionNotificationModes"): "skip-on-success IOCP",
+    ("kernel32.dll", "SleepConditionVariableCS"): "condition variable wait",
+    ("advapi32.dll", "SystemFunction036"): "RtlGenRandom",
+    ("kernel32.dll", "WakeConditionVariable"): "condition variable signal",
+}
+
+
+def pe_stamp_dumpbin(text: str) -> tuple[str, str] | None:
+    """The OS and subsystem version `dumpbin /headers` prints, as (major,
+    minor); None when the header has neither. Differing versions are an error."""
+    found: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        if m := _DUMPBIN_STAMP_RE.match(line):
+            minor = m.group(2).lstrip("0") or "0"
+            found[m.group(3)] = (m.group(1), minor)
+    if not found:
+        return None
+    if len(found) != 2 or len(set(found.values())) != 1:
+        sys.exit(f"error: dumpbin /headers: OS and subsystem versions differ: {found}")
+    return next(iter(found.values()))
+
+
+def judge_native_imports(imports: list[PEImport]) -> list[str]:
+    have = {(i.dll, i.name) for i in imports}
+    return [
+        f"{dll}!{name} is not imported ({why}): "
+        "a legacy fallback leaked into the modern build"
+        for (dll, name), why in LIBUV_NATIVE_IMPORTS.items()
+        if (dll, name) not in have
+    ]
+
+
+def judge_msvc_stamp(stamp: tuple[str, str] | None) -> list[str]:
+    want = ".".join(MSVC_PE_STAMP)
+    if stamp is None:
+        return ["dumpbin /headers shows no OS/subsystem version: header not read"]
+    if stamp != MSVC_PE_STAMP:
+        return [f"OS/subsystem version is {'.'.join(stamp)}, expected {want}"]
+    return []
+
+
+def _dumpbin(binary: Path, option: str) -> str:
     ensure_msvc_env()
-    text = subprocess.run(
-        [tool("dumpbin"), "/imports", str(binary)],
+    out = subprocess.run(
+        [tool("dumpbin"), option, str(binary)],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    return pe_imports_dumpbin(text.replace("\r", ""))
+    return out.replace("\r", "")
 
 
 def cmd_verify_imports(preset: str) -> None:
@@ -4811,9 +4880,19 @@ def cmd_verify_imports(preset: str) -> None:
     ordinals = sorted(import_text(i, tables) for i in imports if i.ordinal is not None)
     if ordinals:
         print(f"ordinals: {', '.join(ordinals)}")
-    if errors := judge_imports(imports, tables, table.label):
+    errors = judge_imports(imports, tables, table.label)
+    if preset == "windows-release":
+        stamp = pe_stamp_dumpbin(_dumpbin(daemon_binary(preset), "/headers"))
+        errors += judge_msvc_stamp(stamp)
+        errors += judge_native_imports(imports)
+    if errors:
         sys.exit("error: " + "; ".join(errors))
     print(f"import floor: {table.label}: pass")
+    if preset == "windows-release":
+        print(
+            f"PE stamp {'.'.join(MSVC_PE_STAMP)}: pass; "
+            f"{len(LIBUV_NATIVE_IMPORTS)} native libuv imports present: pass"
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -6540,6 +6540,122 @@ def test_verify_static_no_longer_judges_individual_imports() -> None:
     assert not hasattr(dev, "TAZD_LEGACY_IMPORTS")
 
 
+_DUMPBIN_HEADERS = """\
+OPTIONAL HEADER VALUES
+             20B magic # (PE32+)
+           14.51 linker version
+           4C600 size of code
+          4D5600 size of initialized data
+               0 size of uninitialized data
+           327F0 entry point (00000001400327F0)
+            1000 base of code
+       140000000 image base (0000000140000000 to 0000000140526FFF)
+            1000 section alignment
+             200 file alignment
+            6.00 operating system version
+            0.00 image version
+            6.00 subsystem version
+               0 Win32 version
+          527000 size of image
+             400 size of headers
+               0 checksum
+               3 subsystem (Windows CUI)
+            8160
+"""
+
+
+def test_pe_stamp_dumpbin_reads_the_os_and_subsystem_version() -> None:
+    assert dev.pe_stamp_dumpbin(_DUMPBIN_HEADERS) == ("6", "0")
+    assert dev.pe_stamp_dumpbin("File Type: EXECUTABLE IMAGE\n") is None
+
+
+def test_pe_stamp_dumpbin_keeps_a_two_digit_minor() -> None:
+    text = _DUMPBIN_HEADERS.replace("6.00 operating", "5.02 operating").replace(
+        "6.00 subsystem", "5.02 subsystem"
+    )
+    assert dev.pe_stamp_dumpbin(text) == ("5", "2")
+
+
+def test_pe_stamp_dumpbin_refuses_differing_versions() -> None:
+    text = _DUMPBIN_HEADERS.replace("6.00 subsystem", "5.02 subsystem")
+    with pytest.raises(SystemExit, match="differ"):
+        dev.pe_stamp_dumpbin(text)
+
+
+def test_judge_msvc_stamp() -> None:
+    assert dev.judge_msvc_stamp(("6", "0")) == []
+    assert dev.judge_msvc_stamp(("5", "2")) == [
+        "OS/subsystem version is 5.2, expected 6.0"
+    ]
+    assert "not read" in dev.judge_msvc_stamp(None)[0]
+
+
+def test_native_imports_pass_the_recorded_msvc_set() -> None:
+    assert len(dev.LIBUV_NATIVE_IMPORTS) == 17
+    assert dev.judge_native_imports(_recorded_imports("taz-windows-x64")) == []
+
+
+def test_native_imports_name_a_missing_import_and_its_reason() -> None:
+    imports = [
+        i
+        for i in _recorded_imports("taz-windows-x64")
+        if i.name != "InitializeConditionVariable"
+    ]
+    errors = dev.judge_native_imports(imports)
+    assert len(errors) == 1
+    assert errors[0].startswith("kernel32.dll!InitializeConditionVariable is not")
+    assert "condition variable" in errors[0]
+    assert "legacy fallback leaked" in errors[0]
+
+
+def test_native_imports_fail_on_a_legacy_build_import_set() -> None:
+    # The mingw legacy build looks these up at run time instead of importing.
+    errors = dev.judge_native_imports(_recorded_imports("taz-windows-x64-legacy"))
+    assert len(errors) >= 10
+
+
+def test_native_imports_are_a_subset_of_the_legacy_deny_list() -> None:
+    assert {n for _d, n in dev.LIBUV_NATIVE_IMPORTS} <= dev.LIBUV_LEGACY_IMPORTS
+
+
+def test_windows_release_floor_is_vista_x64() -> None:
+    assert dev.IMPORT_FLOORS["windows-release"].file == "x64/6.0.6000.txt"
+
+
+def test_cmd_verify_imports_windows_release_checks_stamp_and_native_imports(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _cached_floor("windows-release")
+    cached = _REAL_EXPORT_TABLES / dev.IMPORT_FLOORS["windows-release"].file.replace(
+        "/", "-"
+    )
+    monkeypatch.setattr(dev, "IS_WINDOWS", True)
+    monkeypatch.setattr(dev, "ensure_export_table", lambda *_a, **_k: cached)
+    monkeypatch.setattr(dev, "daemon_binary", lambda _p: Path("tazd.exe"))
+    monkeypatch.setattr(
+        dev, "_read_imports", lambda _p: _recorded_imports("taz-windows-x64")
+    )
+    headers = {"text": _DUMPBIN_HEADERS}
+    monkeypatch.setattr(dev, "_dumpbin", lambda _b, _o: headers["text"])
+    dev.cmd_verify_imports("windows-release")
+    assert "PE stamp 6.0: pass" in capsys.readouterr().out
+    headers["text"] = _DUMPBIN_HEADERS.replace("6.00", "5.02")
+    with pytest.raises(SystemExit, match=r"is 5\.2, expected 6\.0"):
+        dev.cmd_verify_imports("windows-release")
+    headers["text"] = _DUMPBIN_HEADERS
+    monkeypatch.setattr(
+        dev,
+        "_read_imports",
+        lambda _p: [
+            i
+            for i in _recorded_imports("taz-windows-x64")
+            if i.name != "WakeConditionVariable"
+        ],
+    )
+    with pytest.raises(SystemExit, match="WakeConditionVariable is not imported"):
+        dev.cmd_verify_imports("windows-release")
+
+
 _REAL_TOOLCHAIN = dev.mingw_toolchain_dir()
 
 
