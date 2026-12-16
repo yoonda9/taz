@@ -5865,6 +5865,7 @@ def test_ci_mingw_build_checks_every_binary_before_handing_it_on() -> None:
     assert steps["build"]["run"] == "just build ${{ matrix.preset }}"
     for check in (
         "just verify-static ${{ matrix.preset }}",
+        "just verify-imports ${{ matrix.preset }}",
         "just libuv-imports ${{ matrix.preset }}",
     ):
         assert runs[check]["if"] == _BUILT
@@ -5917,6 +5918,47 @@ def test_ci_mingw_release_bundle_waits_for_every_suite() -> None:
         "${{ !cancelled() && steps.release-verify-bundle.outcome == 'success' }}"
     )
     assert upload["with"]["path"] == "out/release/${{ matrix.artifact }}"
+
+
+def test_ci_linux_gcc_checks_the_libuv_patches_are_guard_only() -> None:
+    steps = [
+        s
+        for s in _ci_job("linux")["steps"]
+        if s.get("run") == "just libuv-patches check"
+    ]
+    assert len(steps) == 1
+    # Its own step, on the entry that runs the main checks, and it must still
+    # run after an earlier check went red.
+    assert steps[0]["if"] == (
+        "${{ !cancelled() && steps.deps.outcome == 'success'"
+        " && contains(matrix.checks, 'main') }}"
+    )
+
+
+def test_ci_linux_gcc_fetches_the_export_tables_before_its_tests() -> None:
+    steps = _ci_job("linux")["steps"]
+    runs = [s.get("run") for s in steps]
+    fetch = runs.index("just export-tables")
+    assert runs.count("just export-tables") == 1
+    assert runs.index("just build") < fetch < runs.index("just test")
+    # A failed fetch must not skip the tests, which wait only for the build.
+    assert (
+        steps[fetch]["if"] == "${{ !cancelled() && contains(matrix.checks, 'main') }}"
+    )
+    assert "export-tables" not in steps[runs.index("just test")]["if"]
+
+
+def test_ci_windows_release_bundle_waits_for_verify_imports() -> None:
+    steps = {s["id"]: s for s in _ci_job("windows")["steps"] if "id" in s}
+    imports = steps["release-verify-imports"]
+    assert imports["run"] == "just verify-imports windows-release"
+    assert "contains(matrix.checks, 'release')" in imports["if"]
+    assert "continue-on-error" not in imports
+    assert "steps.release-verify.outcome == 'success'" in steps["release-bundle"]["if"]
+    assert (
+        "steps.release-verify-imports.outcome == 'success'"
+        in steps["release-bundle"]["if"]
+    )
 
 
 def test_ci_aarch64_runs_the_unit_tests_even_when_the_format_check_fails() -> None:

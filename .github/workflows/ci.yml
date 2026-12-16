@@ -173,12 +173,22 @@ jobs:
       - id: build
         if: contains(matrix.checks, 'main')
         run: just build
+      # The tests that read the floor OSes' real export tables skip without
+      # them; this entry fetches them so those tests run.
+      - if: ${{ !cancelled() && contains(matrix.checks, 'main') }}
+        run: just export-tables
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && contains(matrix.checks, 'main') }}
         env:
           TAZ_DAEMON: daemon/build/linux-debug/tazd
         run: just test
       - if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'main') }}
         run: just lint
+
+      # The libuv patch series stays guard-only: with both macros undefined the
+      # patched tree must equal upstream byte for byte.
+      - name: libuv patch series is guard-only
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'main') }}
+        run: just libuv-patches check
 
       - if: ${{ !cancelled() && steps.build.outcome == 'success' && contains(matrix.checks, 'main') }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -595,9 +605,13 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
         run: just verify-static windows-release
 
+      - id: release-verify-imports
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
+        run: just verify-imports windows-release
+
       # Only a binary that passed every check above is published.
       - id: release-bundle
-        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-test-py-system.outcome == 'success' && steps.release-verify.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-test-py-system.outcome == 'success' && steps.release-verify.outcome == 'success' && steps.release-verify-imports.outcome == 'success' }}
         run: just release-bundle windows-release
 
       - id: release-verify-bundle
@@ -704,6 +718,9 @@ jobs:
 
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: just verify-static ${{ matrix.preset }}
+
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: just verify-imports ${{ matrix.preset }}
 
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: just libuv-imports ${{ matrix.preset }}
