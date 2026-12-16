@@ -8,6 +8,7 @@ directly from its file path.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
 from collections.abc import Callable, Sequence
 from pathlib import Path, PureWindowsPath
 from types import ModuleType
@@ -4152,28 +4154,12 @@ LoadConfig [
 """
 
 
-_TAZD_NINE = frozenset(
-    {
-        "AcquireSRWLockExclusive",
-        "ReleaseSRWLockExclusive",
-        "K32GetProcessMemoryInfo",
-        "QueryFullProcessImageNameW",
-        "CompareStringOrdinal",
-        "NeedCurrentDirectoryForExePathW",
-        "InitializeProcThreadAttributeList",
-        "UpdateProcThreadAttribute",
-        "DeleteProcThreadAttributeList",
-    }
-)
-
-
 def _readobj(
     machine: str = "I386",
     os_ver: tuple[str, str] = ("5", "0"),
     subsystem_ver: tuple[str, str] | None = None,
     extra_dll: str = "",
     flags: str | None = None,
-    extra_symbol: str = "",
 ) -> str:
     sub = subsystem_ver or os_ver
     text = _READOBJ_I686.replace(
@@ -4186,9 +4172,6 @@ def _readobj(
     if flags is None:
         flags = "0x8160" if machine == "AMD64" else "0x8140"
     text = text.replace("[ (0x8140)", f"[ ({flags})")
-    if extra_symbol:
-        kernel32 = "  Symbol: CloseHandle (0)\n"
-        text = text.replace(kernel32, f"{kernel32}  Symbol: {extra_symbol} (0)\n")
     if extra_dll:
         text += f"Import {{\n  Name: {extra_dll}\n}}\n"
     return text
@@ -4220,7 +4203,6 @@ def _judge(text: str, arch: str = "i686") -> list[str]:
     errors: list[str] = dev.judge_pe(
         dev.pe_header_fields(text),
         dev.pe_imported_dlls(text),
-        dev.pe_imported_functions(text),
         arch,
     )
     return errors
@@ -4260,70 +4242,6 @@ def test_judge_pe_wants_5_2_for_x86_64() -> None:
     assert _judge(text, "i686")  # 5.2 is wrong for i686
 
 
-_DELAY_IMPORT = """\
-DelayImport {
-  Name: KERNEL32.dll
-  Attributes: 0x1
-  Import {
-    Symbol: CompareStringOrdinal (0)
-    Address: 0x140001000
-  }
-}
-"""
-
-
-def test_tazd_legacy_imports_are_the_nine_with_a_reason_each() -> None:
-    assert set(dev.TAZD_LEGACY_IMPORTS) == _TAZD_NINE
-    assert all(dev.TAZD_LEGACY_IMPORTS.values())
-
-
-def test_pe_imported_functions_reads_regular_and_delay_imports() -> None:
-    assert dev.pe_imported_functions(_READOBJ_I686 + _DELAY_IMPORT) == {
-        "CloseHandle",
-        "_snwprintf",
-        "GetProcessMemoryInfo",
-        "CompareStringOrdinal",
-    }
-
-
-@pytest.mark.parametrize("name", sorted(_TAZD_NINE))
-def test_judge_pe_names_each_post_xp_import(name: str) -> None:
-    (error,) = _judge(_readobj(extra_symbol=name))
-    assert error == f"imports {name}: {dev.TAZD_LEGACY_IMPORTS[name]}"
-
-
-@pytest.mark.parametrize(
-    "name",
-    [
-        "GetTickCount64",  # in LIBUV_LEGACY_IMPORTS
-        "CancelIoEx",
-        "InitOnceExecuteOnce",
-        "_snwprintf_s",  # XP's msvcrt.dll lacks it
-        "QueryFullProcessImageNameA",  # ANSI twin of one of the nine
-        "GetFinalPathNameByHandleA",  # ANSI twin of a libuv name
-        "K32GetModuleFileNameExW",  # any K32* name
-        "K32EnumProcesses",
-    ],
-)
-def test_judge_pe_rejects_other_post_xp_imports(name: str) -> None:
-    (error,) = _judge(_readobj(extra_symbol=name))
-    assert error.startswith(f"imports {name}: ")
-
-
-@pytest.mark.parametrize(
-    "name", ["CreateFileA", "GetModuleHandleA", "LoadLibraryExA", "SetEntriesInAclA"]
-)
-def test_judge_pe_accepts_xp_era_ansi_imports(name: str) -> None:
-    # ANSI functions both exes import today: only post-XP W names have
-    # a denied twin.
-    assert _judge(_readobj(extra_symbol=name)) == []
-
-
-def test_judge_pe_rejects_a_delay_imported_post_xp_function() -> None:
-    (error,) = _judge(_readobj() + _DELAY_IMPORT)
-    assert error.startswith("imports CompareStringOrdinal: ")
-
-
 @pytest.mark.parametrize("flags", ["0x8040", "0x8160"])
 def test_judge_pe_wants_the_exact_i686_dllcharacteristics(flags: str) -> None:
     assert _judge(_readobj(flags=flags)) == [
@@ -4339,11 +4257,6 @@ def test_judge_pe_wants_0x8160_on_x86_64() -> None:
 def test_judge_pe_fails_without_the_dllcharacteristics_field() -> None:
     text = _readobj().replace("  Characteristics [ (0x8140)\n", "")
     assert _judge(text) == ["DllCharacteristics is None, expected 0x8140"]
-
-
-def test_judge_pe_fails_when_no_function_name_was_read() -> None:
-    text = _readobj().replace("Symbol:", "Sym:")
-    assert _judge(text) == ["no imported function names: import table not read"]
 
 
 def test_judge_pe_fails_when_the_import_table_was_not_read() -> None:
@@ -4387,23 +4300,13 @@ def test_cmd_verify_static_checks_the_pe_for_a_mingw_preset(
     assert "stamp: os 5.0 subsystem 5.0 machine IMAGE_FILE_MACHINE_I386" in out
     assert "static link verified" in out
     assert "dllcharacteristics: 0x8140" in out
-    assert "post-XP imports: none" in out
+    assert "post-XP imports" not in out
     # The parsers only see what these options print: without --coff-imports
     # the DLL set would be empty.
     (cmd,) = calls
     assert cmd[0] == str(tmp_path / "tc" / "bin" / "llvm-readobj")
     assert {"--file-headers", "--coff-imports", "--coff-load-config"} <= set(cmd)
     assert cmd[-1] == str(tmp_path / "tazd.exe")
-
-
-def test_cmd_verify_static_names_a_post_xp_import(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    text = _readobj(extra_symbol="AcquireSRWLockExclusive")
-    _patch_mingw_verify(tmp_path, monkeypatch, text)
-    with pytest.raises(SystemExit, match="imports AcquireSRWLockExclusive: "):
-        dev.cmd_verify_static("mingw-i686-release")
-    assert "post-XP imports: ['AcquireSRWLockExclusive']" in capsys.readouterr().out
 
 
 def test_cmd_verify_static_judges_x86_64_as_x86_64(
@@ -6026,3 +5929,661 @@ def test_ci_aarch64_runs_the_unit_tests_even_when_the_format_check_fails() -> No
     assert '(cd "$d" && ./taz_test_format) || status=1' in script
     assert '(cd "$d" && ./taz_tests) || status=1' in script
     assert script.rstrip().endswith('exit "$status"')
+
+
+# --- export tables (import-floor allowlist) -------------------------------------
+
+_TABLE_TEXT = """\
+[KERNEL32.dll]
+1=AcquireSRWLockExclusive
+2=CloseHandle
+5
+
+[msvcrt.dll]
+10=_snwprintf
+"""
+
+
+def _point_table_at(monkeypatch: pytest.MonkeyPatch, table: Any, source: Path) -> None:
+    monkeypatch.setattr(dev, "export_table_url", lambda _t: source.resolve().as_uri())
+    assert table  # the pin under test is passed to ensure_export_table
+
+
+def test_export_table_pins() -> None:
+    assert dev.YY_THUNKS_COMMIT == "34cef89dbe0609cc9e15f61c22f3e1981a6db279"
+    assert {k: v.file for k, v in dev.IMPORT_FLOORS.items()} == {
+        "mingw-i686-release": "x86/5.1.2600.txt",
+        "mingw-x86_64-release": "x64/5.2.3790.txt",
+        "windows-release": "x64/6.0.6000.txt",
+    }
+    assert [t.sha256 for t in dev.IMPORT_FLOORS.values()] == [
+        "3b050a47046c6a0ee8b48222f8c4bff842739dbcf02c61f195f4a451e1691d6f",
+        "72c1f42e6fcaa13a6d847390229e38bd1625a94a597fd9f95bf8ba39dbbf378d",
+        "51e5671218318ed14fcbc0593254a104596c86b64a57397634ffc6a7bfd9796f",
+    ]
+    for table in dev.IMPORT_FLOORS.values():
+        url = dev.export_table_url(table)
+        assert url == (
+            "https://raw.githubusercontent.com/Chuyu-Team/YY-Thunks/"
+            f"{dev.YY_THUNKS_COMMIT}/src/YY.Depends.Analyzer/Config/{table.file}"
+        )
+
+
+def test_export_table_path_honours_cache_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path))
+    table = dev.IMPORT_FLOORS["mingw-i686-release"]
+    assert dev.export_table_path(table) == (
+        tmp_path / "export-tables" / "x86-5.1.2600.txt"
+    )
+
+
+def test_ensure_export_table_reuses_a_valid_cached_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path))
+    data = _TABLE_TEXT.encode()
+    table = dev.ExportTable("x86/t.txt", hashlib.sha256(data).hexdigest(), "t")
+    cached = dev.export_table_path(table)
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(data)
+    monkeypatch.setattr(dev.urllib.request, "urlopen", _no_network)
+    assert dev.ensure_export_table(table) == cached
+
+
+def test_ensure_export_table_fetches_and_refetches_a_corrupt_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path / "cache"))
+    source = tmp_path / "src.txt"
+    source.write_bytes(_TABLE_TEXT.encode())
+    table = dev.ExportTable(
+        "x64/t.txt", hashlib.sha256(source.read_bytes()).hexdigest(), "t"
+    )
+    _point_table_at(monkeypatch, table, source)
+    cached = dev.export_table_path(table)
+    cached.parent.mkdir(parents=True)
+    cached.write_text("corrupt")
+    assert dev.ensure_export_table(table) == cached
+    assert cached.read_bytes() == source.read_bytes()
+    assert [p.name for p in cached.parent.iterdir()] == ["x64-t.txt"]
+
+
+def test_ensure_export_table_refuses_a_corrupt_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path / "cache"))
+    source = tmp_path / "src.txt"
+    source.write_text("tampered")
+    wrong = "0" * 64
+    table = dev.ExportTable("x64/t.txt", wrong, "t")
+    _point_table_at(monkeypatch, table, source)
+    with pytest.raises(SystemExit, match=wrong):
+        dev.ensure_export_table(table)
+    assert list(dev.export_table_path(table).parent.iterdir()) == []
+
+
+def test_ensure_export_table_retries_once_then_names_the_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path / "cache"))
+    table = dev.ExportTable("x64/t.txt", "0" * 64, "t")
+    _point_table_at(monkeypatch, table, tmp_path / "missing.txt")
+    sleeps: list[float] = []
+    monkeypatch.setattr(dev.time, "sleep", sleeps.append)
+    with pytest.raises(
+        SystemExit, match=r"^error: cannot download file:.*missing\.txt"
+    ):
+        dev.ensure_export_table(table)
+    assert sleeps == [5]
+    assert "retrying in 5 s" in capsys.readouterr().err
+    assert list(dev.export_table_path(table).parent.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [urllib.error.URLError("503"), http.client.IncompleteRead(b"partial")],
+)
+def test_ensure_export_table_keeps_a_download_that_succeeds_on_the_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path / "cache"))
+    source = tmp_path / "src.txt"
+    source.write_bytes(_TABLE_TEXT.encode())
+    table = dev.ExportTable(
+        "x64/t.txt", hashlib.sha256(source.read_bytes()).hexdigest(), "t"
+    )
+    _point_table_at(monkeypatch, table, source)
+    real = dev.urllib.request.urlopen
+    calls: list[str] = []
+
+    def flaky(url: str, timeout: float) -> Any:
+        calls.append(url)
+        if len(calls) == 1:
+            raise failure
+        return real(url, timeout=timeout)
+
+    monkeypatch.setattr(dev.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(dev.time, "sleep", lambda _s: None)
+    cached = dev.ensure_export_table(table, quiet=True)
+    assert len(calls) == 2
+    assert cached.read_bytes() == source.read_bytes()
+    assert [p.name for p in cached.parent.iterdir()] == ["x64-t.txt"]
+
+
+def test_cmd_export_tables_fetches_every_floor(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fetched: list[str] = []
+
+    def fake(table: Any, *, quiet: bool = False) -> Path:
+        assert quiet
+        fetched.append(table.file)
+        return Path("/cache") / str(table.file)
+
+    monkeypatch.setattr(dev, "ensure_export_table", fake)
+    dev.cmd_export_tables()
+    assert fetched == [t.file for t in dev.IMPORT_FLOORS.values()]
+    assert capsys.readouterr().out.count("YY-Thunks") == 3
+
+
+def test_parse_export_table_reads_names_and_bare_ordinals() -> None:
+    tables = dev.parse_export_table(_TABLE_TEXT)
+    assert tables == {
+        "kernel32.dll": {1: "AcquireSRWLockExclusive", 2: "CloseHandle", 5: None},
+        "msvcrt.dll": {10: "_snwprintf"},
+    }
+    assert dev.table_has_name(tables, "KERNEL32.DLL", "CloseHandle")
+    assert not dev.table_has_name(tables, "kernel32.dll", "closehandle")
+    assert not dev.table_has_name(tables, "ws2_32.dll", "bind")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "[kernel32.dll]\nfoo\n",
+        "[kernel32.dll]\n1 = x\n",
+        "1=orphan\n[kernel32.dll]\n",
+        "[msvcrt.dll]\n1=a\n",
+    ],
+)
+def test_parse_export_table_refuses_what_it_cannot_read(text: str) -> None:
+    with pytest.raises(SystemExit, match="export table"):
+        dev.parse_export_table(text)
+
+
+# --- PE import readers and the import-floor checker -----------------------------
+
+_READOBJ_IMPORTS = """\
+Import {
+  Name: KERNEL32.dll
+  ImportLookupTableRVA: 0x4DEF8
+  Symbol: CloseHandle (0)
+}
+Import {
+  Name: WS2_32.dll
+  Symbol: WSAIoctl (59)
+  Symbol:  (23)
+  Symbol: WSASend (78)
+  Symbol:  (111)
+}
+DelayImport {
+  Name: SHELL32.dll
+  Attributes: 0x1
+  Import {
+    Symbol: ShellExecuteA (0)
+    Address: 0x140001000
+  }
+  Import {
+    Symbol:  (5)
+    Address: 0x140001008
+  }
+}
+"""
+
+# `dumpbin /imports` of the MSVC tazd.exe (trimmed), then of a one-file program
+# linked with /DELAYLOAD, both recorded on the Windows VM.
+_DUMPBIN_IMPORTS = """\
+Dump of file C:\\taz\\daemon\\build\\windows-release\\tazd.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Section contains the following imports:
+
+    KERNEL32.dll
+             14004E000 Import Address Table
+             140061030 Import Name Table
+                     0 time date stamp
+                     0 Index of first forwarder reference
+
+                          F1 CloseHandle
+                         196 GetLastError
+
+    WS2_32.dll
+             14004E6A8 Import Address Table
+             1400616D8 Import Name Table
+                     0 time date stamp
+                     0 Index of first forwarder reference
+
+                          3B WSAIoctl
+                             Ordinal    23
+                             Ordinal   111
+                          4E WSASend
+
+  Section contains the following delay load imports:
+
+    SHELL32.dll
+              00000001 Characteristics
+      000000014001AB00 Address of HMODULE
+      000000014001AAF0 Import Address Table
+      00000001400192E0 Import Name Table
+      0000000140019300 Bound Import Name Table
+      0000000000000000 Unload Import Name Table
+                     0 time date stamp
+
+                                    00000001400010AA   1AC ShellExecuteA
+
+  Summary
+
+        2000 .data
+        1000 .fptable
+"""
+
+_FLOOR_TABLE = """\
+[KERNEL32.dll]
+1=CloseHandle
+2=GetLastError
+[ws2_32.dll]
+23=WSAStartup
+111=WSAIoctl
+112=WSASend
+[SHELL32.dll]
+5=ShellExecuteA
+"""
+
+
+def test_pe_imports_readobj_reads_names_ordinals_and_delay_loads() -> None:
+    imports = dev.pe_imports_readobj(_READOBJ_IMPORTS)
+    assert imports == [
+        dev.PEImport("kernel32.dll", "CloseHandle", None, False),
+        dev.PEImport("ws2_32.dll", "WSAIoctl", None, False),
+        dev.PEImport("ws2_32.dll", None, 23, False),
+        dev.PEImport("ws2_32.dll", "WSASend", None, False),
+        dev.PEImport("ws2_32.dll", None, 111, False),
+        dev.PEImport("shell32.dll", "ShellExecuteA", None, True),
+        dev.PEImport("shell32.dll", None, 5, True),
+    ]
+
+
+def test_pe_imports_dumpbin_reads_names_ordinals_and_delay_loads() -> None:
+    imports = dev.pe_imports_dumpbin(_DUMPBIN_IMPORTS)
+    assert imports == [
+        dev.PEImport("kernel32.dll", "CloseHandle", None, False),
+        dev.PEImport("kernel32.dll", "GetLastError", None, False),
+        dev.PEImport("ws2_32.dll", "WSAIoctl", None, False),
+        dev.PEImport("ws2_32.dll", None, 23, False),
+        dev.PEImport("ws2_32.dll", None, 111, False),
+        dev.PEImport("ws2_32.dll", "WSASend", None, False),
+        dev.PEImport("shell32.dll", "ShellExecuteA", None, True),
+    ]
+
+
+# The delay-load section of a one-file MSVC x64 program calling htons, ntohs
+# (ws2_32.lib imports both by ordinal) and ShellExecuteA, linked with
+# /DELAYLOAD:ws2_32.dll /DELAYLOAD:shell32.dll: `dumpbin /imports` on the
+# Windows VM, then the pinned llvm-readobj on the same exe.
+_DUMPBIN_DELAY_ORDINALS = """\
+  Section contains the following delay load imports:
+
+    WS2_32.dll
+              00000001 Characteristics
+      000000014001AB20 Address of HMODULE
+      000000014001AB00 Import Address Table
+      0000000140019318 Import Name Table
+      0000000140019340 Bound Import Name Table
+      0000000000000000 Unload Import Name Table
+                     0 time date stamp
+
+                                    00000001400010F0       Ordinal    15
+                                    00000001400010E4       Ordinal     9
+
+    SHELL32.dll
+              00000001 Characteristics
+      000000014001AB28 Address of HMODULE
+      000000014001AAF0 Import Address Table
+      0000000140019308 Import Name Table
+      0000000140019358 Bound Import Name Table
+      0000000000000000 Unload Import Name Table
+                     0 time date stamp
+
+                                    0000000140001175   1AC ShellExecuteA
+
+  Summary
+"""
+
+_READOBJ_DELAY_ORDINALS = """\
+DelayImport {
+  Name: WS2_32.dll
+  Attributes: 0x1
+  ModuleHandle: 0x1AB20
+  ImportAddressTable: 0x1AB00
+  ImportNameTable: 0x19318
+  BoundDelayImportTable: 0x19340
+  UnloadDelayImportTable: 0x0
+  Import {
+    Symbol:  (15)
+    Address: 0x1400010F0
+  }
+  Import {
+    Symbol:  (9)
+    Address: 0x1400010E4
+  }
+}
+DelayImport {
+  Name: SHELL32.dll
+  Attributes: 0x1
+  ModuleHandle: 0x1AB28
+  ImportAddressTable: 0x1AAF0
+  ImportNameTable: 0x19308
+  BoundDelayImportTable: 0x19358
+  UnloadDelayImportTable: 0x0
+  Import {
+    Symbol: ShellExecuteA (428)
+    Address: 0x140001175
+  }
+}
+"""
+
+
+def test_both_readers_read_recorded_delay_load_ordinals_alike() -> None:
+    expected = [
+        dev.PEImport("ws2_32.dll", None, 15, True),
+        dev.PEImport("ws2_32.dll", None, 9, True),
+        dev.PEImport("shell32.dll", "ShellExecuteA", None, True),
+    ]
+    assert dev.pe_imports_dumpbin(_DUMPBIN_DELAY_ORDINALS) == expected
+    assert dev.pe_imports_readobj(_READOBJ_DELAY_ORDINALS) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        # a Symbol line without its (hint) or (ordinal)
+        ("Import {\n  Name: KERNEL32.dll\n  Symbol: CloseHandle\n}\n", 3),
+        # a block whose DLL line the reader does not know
+        (
+            "DelayImport {\n  DllName: SHELL32.dll\n  Import {\n"
+            "    Symbol: ShellExecuteA (0)\n  }\n}\n",
+            4,
+        ),
+    ],
+)
+def test_pe_imports_readobj_refuses_a_symbol_it_cannot_place(
+    text: str, line: int
+) -> None:
+    with pytest.raises(SystemExit, match=f"llvm-readobj --coff-imports line {line}:"):
+        dev.pe_imports_readobj(text)
+
+
+def test_pe_imports_dumpbin_refuses_a_row_it_cannot_read() -> None:
+    text = _DUMPBIN_IMPORTS.replace(
+        "                          4E WSASend", "   garbage   "
+    )
+    with pytest.raises(SystemExit, match="cannot parse"):
+        dev.pe_imports_dumpbin(text)
+
+
+def test_pe_imports_readers_read_nothing_from_foreign_text() -> None:
+    assert dev.pe_imports_readobj("File: x\n") == []
+    assert dev.pe_imports_dumpbin("File Type: EXECUTABLE IMAGE\n") == []
+
+
+def _floor() -> Any:
+    return dev.parse_export_table(_FLOOR_TABLE)
+
+
+def test_judge_imports_passes_what_the_floor_exports() -> None:
+    imports = dev.pe_imports_readobj(_READOBJ_IMPORTS)
+    assert dev.judge_imports(imports, _floor(), "floor") == []
+
+
+def test_judge_imports_fails_a_post_floor_name() -> None:
+    imports = [dev.PEImport("kernel32.dll", "InitializeConditionVariable", None)]
+    assert dev.judge_imports(imports, _floor(), "Windows XP SP3 x86") == [
+        "kernel32.dll!InitializeConditionVariable is not exported by Windows XP SP3 x86"
+    ]
+
+
+def test_judge_imports_compares_dll_names_without_case() -> None:
+    imports = [dev.PEImport("kernel32.dll", "CloseHandle", None)]
+    assert (
+        dev.judge_imports(
+            imports,
+            dev.parse_export_table(
+                _FLOOR_TABLE.upper().replace("CLOSEHANDLE", "CloseHandle")
+            ),
+            "f",
+        )
+        == []
+    )
+
+
+def test_judge_imports_fails_an_ordinal_the_table_lacks_and_names_one_it_has() -> None:
+    bad = dev.PEImport("ws2_32.dll", None, 999)
+    good = dev.PEImport("ws2_32.dll", None, 23)
+    assert dev.judge_imports([good, bad], _floor(), "floor") == [
+        "ws2_32.dll!#999 is not an ordinal of floor"
+    ]
+    assert dev.import_text(good, _floor()) == "ws2_32.dll!#23 (WSAStartup)"
+
+
+def test_judge_imports_fails_a_delay_load_import_the_floor_lacks() -> None:
+    imports = [dev.PEImport("shell32.dll", "ShellExecuteExW", None, True)]
+    assert dev.judge_imports(imports, _floor(), "floor") == [
+        "delay-load shell32.dll!ShellExecuteExW is not exported by floor"
+    ]
+
+
+def test_judge_imports_fails_a_dll_with_no_table() -> None:
+    imports = [dev.PEImport("bcrypt.dll", "BCryptGenRandom", None)]
+    (error,) = dev.judge_imports(imports, _floor(), "floor")
+    assert "bcrypt.dll!BCryptGenRandom" in error and "no export table" in error
+
+
+def test_judge_imports_fails_an_empty_list() -> None:
+    (error,) = dev.judge_imports([], _floor(), "floor")
+    assert "import table not read" in error
+
+
+def test_import_summary_counts_ordinals_and_delay_loads() -> None:
+    imports = dev.pe_imports_readobj(_READOBJ_IMPORTS)
+    assert dev.import_summary(imports) == (
+        "7 imports from 3 DLLs (3 by ordinal, 2 delay-load)"
+    )
+
+
+_IMPORT_SETS = {
+    "taz-windows-x86": "mingw-i686-release",
+    "taz-windows-x64-legacy": "mingw-x86_64-release",
+    "taz-windows-x64": "windows-release",
+}
+
+
+def _recorded_imports(artifact: str) -> list[Any]:
+    path = Path(__file__).resolve().parent / "data" / "imports" / f"{artifact}.txt"
+    imports = []
+    for line in path.read_text().splitlines():
+        dll, _, what = line.partition("!")
+        if what.startswith("#"):
+            imports.append(dev.PEImport(dll, None, int(what[1:])))
+        else:
+            imports.append(dev.PEImport(dll, what, None))
+    return imports
+
+
+# The autouse fixture gives each test an empty cache; the real tables are read
+# from the cache root as it was when the module loaded, never downloaded here
+# (`just export-tables` fetches them; CI's Linux GCC entry does).
+_REAL_EXPORT_TABLES = dev.cache_root() / "export-tables"
+
+
+def _cached_floor(preset: str) -> Any:
+    table = dev.IMPORT_FLOORS[preset]
+    path = _REAL_EXPORT_TABLES / table.file.replace("/", "-")
+    if (
+        not path.is_file()
+        or hashlib.sha256(path.read_bytes()).hexdigest() != table.sha256
+    ):
+        pytest.skip(f"{table.file} is not cached; run `just export-tables`")
+    return dev.parse_export_table(path.read_text())
+
+
+@pytest.mark.parametrize("artifact", sorted(_IMPORT_SETS))
+def test_recorded_release_imports_pass_their_floor(artifact: str) -> None:
+    preset = _IMPORT_SETS[artifact]
+    tables = _cached_floor(preset)
+    errors = dev.judge_imports(
+        _recorded_imports(artifact), tables, dev.IMPORT_FLOORS[preset].label
+    )
+    assert errors == []
+
+
+@pytest.mark.parametrize("artifact", ["taz-windows-x86", "taz-windows-x64-legacy"])
+def test_recorded_legacy_imports_fail_on_a_planted_vista_function(
+    artifact: str,
+) -> None:
+    preset = _IMPORT_SETS[artifact]
+    tables = _cached_floor(preset)
+    label = dev.IMPORT_FLOORS[preset].label
+    planted = [
+        *_recorded_imports(artifact),
+        dev.PEImport("kernel32.dll", "InitializeConditionVariable", None),
+    ]
+    assert dev.judge_imports(planted, tables, label) == [
+        f"kernel32.dll!InitializeConditionVariable is not exported by {label}"
+    ]
+
+
+@pytest.mark.parametrize("name", ["_snwprintf_s", "_Wcsftime"])
+def test_xp_table_lacks_msvcrt_functions_added_later(name: str) -> None:
+    tables = _cached_floor("mingw-i686-release")
+    imports = [dev.PEImport("msvcrt.dll", name, None)]
+    (error,) = dev.judge_imports(imports, tables, "XP")
+    assert error == f"msvcrt.dll!{name} is not exported by XP"
+
+
+def _patch_verify_imports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readobj_text: str
+) -> None:
+    binary = tmp_path / "tazd.exe"
+    binary.write_bytes(b"MZ")
+    table = tmp_path / "floor.txt"
+    table.write_text(_FLOOR_TABLE)
+    monkeypatch.setattr(dev, "daemon_binary", lambda _preset: binary)
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: tmp_path / "tc")
+    monkeypatch.setattr(dev, "ensure_export_table", lambda *_a, **_k: table)
+    monkeypatch.setattr(dev.subprocess, "run", _fake_tool_run(readobj_text))
+
+
+def test_cmd_verify_imports_passes_and_reports_counts_and_ordinals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _patch_verify_imports(tmp_path, monkeypatch, _READOBJ_IMPORTS)
+    dev.cmd_verify_imports("mingw-i686-release")
+    out = capsys.readouterr().out
+    assert "7 imports from 3 DLLs (3 by ordinal, 2 delay-load)" in out
+    assert "kernel32.dll 1, shell32.dll 2, ws2_32.dll 4" in out
+    assert "ws2_32.dll!#23 (WSAStartup)" in out
+    assert f"import floor: {dev.EXPORTS_XP_SP3_X86.label}: pass" in out
+
+
+def test_cmd_verify_imports_names_dll_function_and_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = _READOBJ_IMPORTS.replace("CloseHandle", "InitializeConditionVariable")
+    _patch_verify_imports(tmp_path, monkeypatch, text)
+    with pytest.raises(
+        SystemExit,
+        match=(
+            r"kernel32\.dll!InitializeConditionVariable is not exported by "
+            r"Windows XP SP3 x86 \(YY-Thunks 5\.1\.2600\)"
+        ),
+    ):
+        dev.cmd_verify_imports("mingw-i686-release")
+
+
+def test_cmd_verify_imports_fails_when_nothing_was_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_verify_imports(tmp_path, monkeypatch, "File: tazd.exe\n")
+    with pytest.raises(SystemExit, match="import table not read"):
+        dev.cmd_verify_imports("mingw-x86_64-release")
+
+
+@pytest.mark.parametrize("preset", ["linux-release", "windows-debug", "release"])
+def test_cmd_verify_imports_refuses_other_presets(preset: str) -> None:
+    with pytest.raises(SystemExit, match=r"mingw-i686-release.*windows-release"):
+        dev.cmd_verify_imports(preset)
+
+
+def test_cmd_verify_imports_refuses_windows_release_off_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(dev, "IS_WINDOWS", False)
+    with pytest.raises(SystemExit, match="Windows only"):
+        dev.cmd_verify_imports("windows-release")
+
+
+def test_verify_static_no_longer_judges_individual_imports() -> None:
+    assert not hasattr(dev, "tazd_post_xp_import")
+    assert not hasattr(dev, "TAZD_LEGACY_IMPORTS")
+
+
+_REAL_TOOLCHAIN = dev.mingw_toolchain_dir()
+
+
+@pytest.mark.skipif(
+    not (_REAL_TOOLCHAIN / "bin" / "llvm-readobj").is_file() or sys.platform != "linux",
+    reason="the pinned llvm-mingw toolchain is not installed",
+)
+@pytest.mark.parametrize("planted", [True, False])
+def test_verify_imports_judges_a_real_cross_built_exe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    planted: bool,
+) -> None:
+    preset = "mingw-x86_64-release"
+    table = dev.IMPORT_FLOORS[preset]
+    cached = _REAL_EXPORT_TABLES / table.file.replace("/", "-")
+    if not cached.is_file():
+        pytest.skip(f"{table.file} is not cached; run `just export-tables`")
+    call = "InitializeConditionVariable(&cv);" if planted else ""
+    source = tmp_path / "planted.c"
+    source.write_text(
+        "#include <windows.h>\n"
+        "int main(void) { CONDITION_VARIABLE cv; " + call + " return 0; }\n"
+    )
+    exe = tmp_path / "planted.exe"
+    subprocess.run(
+        [
+            str(_REAL_TOOLCHAIN / "bin" / "x86_64-w64-mingw32-clang"),
+            "-D_WIN32_WINNT=0x0600",
+            str(source),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(dev, "daemon_binary", lambda _preset: exe)
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: _REAL_TOOLCHAIN)
+    monkeypatch.setattr(dev, "ensure_export_table", lambda *_a, **_k: cached)
+    if planted:
+        with pytest.raises(
+            SystemExit, match=r"kernel32\.dll!InitializeConditionVariable is not"
+        ):
+            dev.cmd_verify_imports(preset)
+    else:
+        dev.cmd_verify_imports(preset)
+        assert "pass" in capsys.readouterr().out

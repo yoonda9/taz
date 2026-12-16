@@ -58,6 +58,11 @@ Subcommands:
     coverage --build-dir DIR   gcovr report for a coverage-instrumented build
     doctor               report tools mise cannot provide / missing pinned tools
     clean                remove daemon build directories
+    verify-imports PRESET judge every import of a release artifact against the
+                          export table of its floor OS (mingw presets; and
+                          windows-release on Windows)
+    export-tables        fetch and verify those floors' export tables into
+                         the cache
     verify-static PRESET check a preset's already-built daemon binary is
                          fully static (ELF/dumpbin checks, NSS source guard,
                          and on Linux a FROM-scratch docker smoke run)
@@ -79,6 +84,7 @@ import codecs
 import contextlib
 import ctypes
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -510,6 +516,259 @@ def cmd_mingw_toolchain(*, print_only: bool, print_key: bool) -> None:
         print(f"mingw-toolchain-{MINGW_TOOLCHAIN.sha256}")
         return
     print(ensure_mingw_toolchain(quiet=print_only))
+
+
+# Export tables of the floor operating systems, the allowlist `verify-imports`
+# judges every import against. Source: Chuyu-Team/YY-Thunks (MIT licence),
+# src/YY.Depends.Analyzer/Config/<arch>/<version>.txt: one dump of a real
+# Windows install's DLL exports per file. Pinned by commit and by each file's
+# sha256, fetched on demand into the cache and never vendored (the repository
+# stays MPL-2.0 only). A bump edits the commit and the three digests here.
+YY_THUNKS_COMMIT = "34cef89dbe0609cc9e15f61c22f3e1981a6db279"
+
+
+class ExportTable(NamedTuple):
+    file: str  # path under Config/, e.g. "x86/5.1.2600.txt"
+    sha256: str
+    label: str  # names the OS in error messages
+
+
+EXPORTS_XP_SP3_X86 = ExportTable(
+    "x86/5.1.2600.txt",
+    "3b050a47046c6a0ee8b48222f8c4bff842739dbcf02c61f195f4a451e1691d6f",
+    "Windows XP SP3 x86 (YY-Thunks 5.1.2600)",
+)
+EXPORTS_2003_X64 = ExportTable(
+    "x64/5.2.3790.txt",
+    "72c1f42e6fcaa13a6d847390229e38bd1625a94a597fd9f95bf8ba39dbbf378d",
+    "Windows Server 2003 / XP x64 (YY-Thunks 5.2.3790)",
+)
+EXPORTS_VISTA_X64 = ExportTable(
+    "x64/6.0.6000.txt",
+    "51e5671218318ed14fcbc0593254a104596c86b64a57397634ffc6a7bfd9796f",
+    "Windows Vista x64 (YY-Thunks 6.0.6000)",
+)
+
+# The floor each release preset's artifact must load on.
+IMPORT_FLOORS: dict[str, ExportTable] = {
+    "mingw-i686-release": EXPORTS_XP_SP3_X86,
+    "mingw-x86_64-release": EXPORTS_2003_X64,
+    "windows-release": EXPORTS_VISTA_X64,
+}
+
+# DLL name (lowercase) -> ordinal -> exported name (None: exported by ordinal only).
+ExportMap = dict[str, dict[int, str | None]]
+
+
+def export_table_url(table: ExportTable) -> str:
+    return (
+        "https://raw.githubusercontent.com/Chuyu-Team/YY-Thunks/"
+        f"{YY_THUNKS_COMMIT}/src/YY.Depends.Analyzer/Config/{table.file}"
+    )
+
+
+def export_table_path(table: ExportTable) -> Path:
+    return cache_root() / "export-tables" / table.file.replace("/", "-")
+
+
+def ensure_export_table(table: ExportTable, *, quiet: bool = False) -> Path:
+    """Return the cached table file, fetching it first when it is absent or
+    its sha256 differs from the pin. A bad download is refused, never kept."""
+    path = export_table_path(table)
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == table.sha256:
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, part_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f"{path.name}.", suffix=".part"
+    )
+    part = Path(part_name)
+    os.close(fd)
+    url = export_table_url(table)
+    try:
+        if not quiet:
+            print(f"downloading {url}")
+        try:
+            actual = _fetch_to(url, part)
+        except (OSError, http.client.HTTPException) as exc:
+            # One retry: CI fetches the tables on every run, uncached.
+            print(f"download failed ({exc}); retrying in 5 s", file=sys.stderr)
+            time.sleep(5)
+            try:
+                actual = _fetch_to(url, part)
+            except (OSError, http.client.HTTPException) as again:
+                sys.exit(f"error: cannot download {url}: {again}")
+        if actual != table.sha256:
+            sys.exit(
+                f"error: export table {table.file} checksum mismatch: "
+                f"expected {table.sha256}, got {actual}. Nothing installed."
+            )
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+    return path
+
+
+def _fetch_to(url: str, dest: Path) -> str:
+    """Write `url` (built from a pinned commit, never from user input) to
+    `dest` and return its sha256."""
+    digest = hashlib.sha256()
+    with (
+        dest.open("wb") as out,
+        urllib.request.urlopen(url, timeout=60) as response,  # noqa: S310
+    ):
+        while chunk := response.read(1024 * 1024):
+            out.write(chunk)
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def cmd_export_tables() -> None:
+    """Fetch and verify every floor's export table into the cache."""
+    for table in IMPORT_FLOORS.values():
+        print(f"{table.label}: {ensure_export_table(table, quiet=True)}")
+
+
+def parse_export_table(text: str) -> ExportMap:
+    """Parse a YY-Thunks dump: `[dll]` headers, `ordinal=name` and bare `ordinal`
+    lines. Any other line is a format change and fails the parse."""
+    tables: ExportMap = {}
+    current: dict[int, str | None] | None = None
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]") and len(line) > 2:
+            current = tables.setdefault(line[1:-1].lower(), {})
+            continue
+        match = re.fullmatch(r"(\d+)(?:=(\S+))?", line)
+        if current is None or match is None:
+            sys.exit(f"error: export table line {number}: cannot parse {raw!r}")
+        current[int(match.group(1))] = match.group(2)
+    if "kernel32.dll" not in tables:
+        sys.exit("error: export table not read: no [kernel32.dll] section")
+    return tables
+
+
+def table_has_name(tables: ExportMap, dll: str, name: str) -> bool:
+    return name in tables.get(dll.lower(), {}).values()
+
+
+class PEImport(NamedTuple):
+    """One import of a PE file: by name or by ordinal, regular or delay-load."""
+
+    dll: str  # lowercased
+    name: str | None
+    ordinal: int | None
+    delay: bool = False
+
+
+_READOBJ_SYMBOL_RE = re.compile(r"^\s+Symbol:\s*([^\s(]*)\s*\((\d+)\)")
+
+
+def pe_imports_readobj(text: str) -> list[PEImport]:
+    """Every import in `llvm-readobj --coff-imports` output, regular and
+    delay-load. A `Symbol:` with no name is an import by ordinal; the number
+    in parentheses is then the ordinal (for a named one it is the hint)."""
+    imports: list[PEImport] = []
+    dll: str | None = None
+    delay = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.startswith(("Import {", "DelayImport {")):
+            delay = line.startswith("Delay")
+            dll = None
+        elif dll is None and (m := _PE_IMPORT_NAME_RE.match(line)):
+            dll = m.group(1).lower()
+        elif line.lstrip().startswith("Symbol:"):
+            m = _READOBJ_SYMBOL_RE.match(line)
+            if dll is None or m is None:
+                sys.exit(
+                    f"error: llvm-readobj --coff-imports line {number}: "
+                    f"cannot parse {line!r}"
+                )
+            name, hint = m.groups()
+            if name:
+                imports.append(PEImport(dll, name, None, delay))
+            else:
+                imports.append(PEImport(dll, None, int(hint), delay))
+    return imports
+
+
+_DUMPBIN_SECTION_RE = re.compile(
+    r"^\s+Section contains the following (delay load )?imports:"
+)
+_DUMPBIN_DLL_RE = re.compile(r"^ {4}(\S+)\s*$")
+_DUMPBIN_ORDINAL_RE = re.compile(r"^\s{10,}(?:[0-9A-F]{16}\s+)?Ordinal\s+(\d+)\s*$")
+_DUMPBIN_NAME_RE = re.compile(r"^\s{10,}(?:[0-9A-F]{16}\s+)?[0-9A-F]+ (\S+)\s*$")
+
+
+def pe_imports_dumpbin(text: str) -> list[PEImport]:
+    """Every import in `dumpbin /imports` output: the regular and the delay-load
+    section. Each DLL has a block of header lines (address tables, time stamp),
+    a blank line, then one row per import: `<hint> <name>` or `Ordinal <n>`
+    (delay-load rows lead with the thunk address)."""
+    imports: list[PEImport] = []
+    dll: str | None = None
+    delay = False
+    rows = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if m := _DUMPBIN_SECTION_RE.match(line):
+            delay, dll, rows = bool(m.group(1)), None, False
+        elif line.strip() == "Summary":
+            break
+        elif not line.strip():
+            rows = rows or dll is not None
+        elif not rows and (m := _DUMPBIN_DLL_RE.match(line)):
+            dll = m.group(1).lower()
+        elif rows and dll is not None:
+            if m := _DUMPBIN_DLL_RE.match(line):
+                dll, rows = m.group(1).lower(), False
+            elif m := _DUMPBIN_ORDINAL_RE.match(line):
+                imports.append(PEImport(dll, None, int(m.group(1)), delay))
+            elif m := _DUMPBIN_NAME_RE.match(line):
+                imports.append(PEImport(dll, m.group(1), None, delay))
+            else:
+                sys.exit(
+                    f"error: dumpbin /imports line {number}: cannot parse {line!r}"
+                )
+    return imports
+
+
+def import_text(imp: PEImport, tables: ExportMap) -> str:
+    """`dll!name`, or `dll!#n (name)` for an ordinal, as the floor table knows it."""
+    if imp.name is not None:
+        return f"{imp.dll}!{imp.name}"
+    exported = tables.get(imp.dll, {}).get(imp.ordinal or 0)
+    return f"{imp.dll}!#{imp.ordinal}" + (f" ({exported})" if exported else "")
+
+
+def judge_imports(imports: list[PEImport], tables: ExportMap, label: str) -> list[str]:
+    """Errors for every import the floor OS (`label`) does not export; empty
+    when all pass. An empty list fails: the import table was not read."""
+    if not imports:
+        return ["no imports read: import table not read"]
+    errors: list[str] = []
+    for imp in sorted(
+        set(imports), key=lambda i: (i.dll, i.name or "", i.ordinal or 0)
+    ):
+        what = ("delay-load " if imp.delay else "") + import_text(imp, tables)
+        if imp.dll not in tables:
+            errors.append(f"{what}: no export table for {imp.dll} in {label}")
+        elif imp.name is not None:
+            if not table_has_name(tables, imp.dll, imp.name):
+                errors.append(f"{what} is not exported by {label}")
+        elif imp.ordinal not in tables[imp.dll]:
+            errors.append(f"{what} is not an ordinal of {label}")
+    return errors
+
+
+def import_summary(imports: list[PEImport]) -> str:
+    dlls = {i.dll for i in imports}
+    ordinals = sum(i.ordinal is not None for i in imports)
+    delayed = sum(i.delay for i in imports)
+    return (
+        f"{len(imports)} imports from {len(dlls)} DLLs "
+        f"({ordinals} by ordinal, {delayed} delay-load)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -4366,43 +4625,6 @@ _PE_VERSION_KEYS = (
 _PE_FIELD_RE = re.compile(r"^\s+(\w+): (\S+)")
 _PE_CHARACTERISTICS_RE = re.compile(r"^\s+Characteristics \[ \((0x[0-9A-Fa-f]+)\)")
 _PE_IMPORT_NAME_RE = re.compile(r"^\s+Name: (\S+)")
-_PE_IMPORT_SYMBOL_RE = re.compile(r"^\s+Symbol: ([^\s(]+) \(\d+\)")
-
-# Functions Windows XP's DLLs lack: tazd.exe must reach each through a run-time
-# lookup or an XP-era replacement, or XP refuses to load it.
-TAZD_LEGACY_IMPORTS: dict[str, str] = {
-    "AcquireSRWLockExclusive": "Vista SRW lock; use a critical section",
-    "ReleaseSRWLockExclusive": "Vista SRW lock; use a critical section",
-    "K32GetProcessMemoryInfo": (
-        "Windows 7 kernel32 export; build with PSAPI_VERSION=1 and link psapi"
-    ),
-    "QueryFullProcessImageNameW": "added in Vista; look it up at run time",
-    "CompareStringOrdinal": "added in Vista; look it up at run time",
-    "NeedCurrentDirectoryForExePathW": (
-        "added in Vista (2003 on x64); look it up at run time"
-    ),
-    "InitializeProcThreadAttributeList": "added in Vista; look it up at run time",
-    "UpdateProcThreadAttribute": "added in Vista; look it up at run time",
-    "DeleteProcThreadAttributeList": "added in Vista; look it up at run time",
-}
-
-
-def tazd_post_xp_import(name: str) -> str | None:
-    """Why importing `name` keeps tazd.exe from loading on XP, or None.
-
-    The nine above, every post-XP function the libuv check knows, the ANSI
-    twin of any of their W functions, and every K32* name (Windows 7 moved
-    psapi's functions into kernel32 under that prefix).
-    """
-    if (reason := TAZD_LEGACY_IMPORTS.get(name)) is not None:
-        return reason
-    known = TAZD_LEGACY_IMPORTS.keys() | LIBUV_LEGACY_IMPORTS
-    if name in known or (name.endswith("A") and f"{name[:-1]}W" in known):
-        return "not exported on Windows XP"
-    if name.startswith("K32"):
-        return "Windows 7 kernel32 export; build with PSAPI_VERSION=1 and link psapi"
-    return None
-
 
 # What lld sets for each arch: TERMINAL_SERVER_AWARE, NX_COMPAT, DYNAMIC_BASE,
 # and HIGH_ENTROPY_VA on x86_64. Anything else means a link flag changed.
@@ -4453,35 +4675,18 @@ def pe_imported_dlls(text: str) -> set[str]:
     return dlls
 
 
-def pe_imported_functions(text: str) -> set[str]:
-    """Function names from `llvm-readobj --coff-imports` (regular + delay)."""
-    return {
-        m.group(1)
-        for line in text.splitlines()
-        if (m := _PE_IMPORT_SYMBOL_RE.match(line))
-    }
-
-
 # Every mingw tazd.exe imports these; their absence means the import table was
 # not read (an `llvm-readobj` option or output format changed), so the DLL
 # check below would pass having checked nothing.
 PE_ALWAYS_IMPORTED: frozenset[str] = frozenset({"kernel32.dll", "msvcrt.dll"})
 
 
-def judge_pe(
-    fields: dict[str, str], dlls: set[str], functions: set[str], arch: str
-) -> list[str]:
-    """Errors for a mingw tazd.exe's header and import set; empty when it passes."""
+def judge_pe(fields: dict[str, str], dlls: set[str], arch: str) -> list[str]:
+    """Errors for a mingw tazd.exe's header and DLL set; empty when it passes.
+    Individual imports are judged by `verify-imports`."""
     errors: list[str] = []
     if missing := sorted(PE_ALWAYS_IMPORTED - dlls):
         errors.append(f"no import of {', '.join(missing)}: import table not read")
-    elif not functions:
-        errors.append("no imported function names: import table not read")
-    errors.extend(
-        f"imports {name}: {reason}"
-        for name in sorted(functions)
-        if (reason := tazd_post_xp_import(name)) is not None
-    )
     flags, want_flags = (
         fields.get("DllCharacteristics"),
         MINGW_PE_DLLCHARACTERISTICS[arch],
@@ -4520,7 +4725,6 @@ def _verify_static_pe(binary: Path, arch: str) -> None:
     ).stdout
     fields = pe_header_fields(text)
     dlls = pe_imported_dlls(text)
-    functions = pe_imported_functions(text)
     major, minor = MINGW_PE_STAMP[arch]
     print(
         f"stamp: os {fields.get('MajorOperatingSystemVersion')}."
@@ -4535,9 +4739,7 @@ def _verify_static_pe(binary: Path, arch: str) -> None:
         f"loadconfig size: {fields.get('LoadConfigSize')}"
     )
     print(f"dependencies: {sorted(dlls)}")
-    legacy = sorted(name for name in functions if tazd_post_xp_import(name))
-    print(f"post-XP imports: {legacy or 'none'}")
-    if errors := judge_pe(fields, dlls, functions, arch):
+    if errors := judge_pe(fields, dlls, arch):
         sys.exit("error: " + "; ".join(errors))
 
 
@@ -4561,6 +4763,57 @@ def cmd_verify_static(preset: str, *, smoke: bool = True) -> None:
     else:
         _verify_static_linux(binary, smoke=smoke)
     print("static link verified")
+
+
+# ---------------------------------------------------------------------------
+# verify-imports: every import judged against the floor OS's export table
+# ---------------------------------------------------------------------------
+def _read_imports(preset: str) -> list[PEImport]:
+    binary = daemon_binary(preset)
+    if not binary.exists():
+        sys.exit(f"error: {binary} not found (run `just build {preset}` first)")
+    if is_mingw_preset(preset):
+        readobj = ensure_mingw_toolchain(quiet=True) / "bin" / "llvm-readobj"
+        text = subprocess.run(
+            [str(readobj), "--coff-imports", str(binary)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        return pe_imports_readobj(text)
+    ensure_msvc_env()
+    text = subprocess.run(
+        [tool("dumpbin"), "/imports", str(binary)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return pe_imports_dumpbin(text.replace("\r", ""))
+
+
+def cmd_verify_imports(preset: str) -> None:
+    table = IMPORT_FLOORS.get(preset)
+    if table is None or (preset == "windows-release" and not IS_WINDOWS):
+        sys.exit(
+            f"error: verify-imports takes {', '.join(IMPORT_FLOORS)} "
+            "(windows-release on Windows only)"
+        )
+    imports = _read_imports(preset)
+    tables = parse_export_table(ensure_export_table(table).read_text())
+    per_dll: dict[str, int] = {}
+    for imp in imports:
+        per_dll[imp.dll] = per_dll.get(imp.dll, 0) + 1
+    print(
+        f"verify-imports {preset}: {import_summary(imports)} ("
+        + ", ".join(f"{d} {n}" for d, n in sorted(per_dll.items()))
+        + ")"
+    )
+    ordinals = sorted(import_text(i, tables) for i in imports if i.ordinal is not None)
+    if ordinals:
+        print(f"ordinals: {', '.join(ordinals)}")
+    if errors := judge_imports(imports, tables, table.label):
+        sys.exit("error: " + "; ".join(errors))
+    print(f"import floor: {table.label}: pass")
 
 
 # ---------------------------------------------------------------------------
@@ -4989,6 +5242,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--seconds", type=int, default=60)
     sub.add_parser("doctor")
     sub.add_parser("clean")
+    p = sub.add_parser("verify-imports")
+    p.add_argument("preset")
+    sub.add_parser("export-tables")
     p = sub.add_parser("verify-static")
     p.add_argument("preset")
     p.add_argument(
@@ -5084,6 +5340,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_doctor()
         case "clean":
             cmd_clean()
+        case "verify-imports":
+            cmd_verify_imports(args.preset)
+        case "export-tables":
+            cmd_export_tables()
         case "verify-static":
             cmd_verify_static(args.preset, smoke=not args.no_smoke)
         case "test-prebuilt":

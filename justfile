@@ -12,6 +12,7 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
 preset := if os() == "windows" { "windows-debug" } else { "linux-debug" }
 release := if os() == "windows" { "windows-release" } else { "linux-musl-release" }
+windows_release := if os() == "windows" { "windows-release" } else { "mingw-x86_64-release" }
 dev := "uv run python tools/dev.py"
 win := "uv run python tools/win.py"
 
@@ -108,6 +109,17 @@ build preset=preset: (configure preset)
 # Remove daemon build directories
 clean:
     {{ dev }} clean
+
+# Build preset, then judge every import of its binary (ordinal and delay-load
+# ones too) against the export table of its floor OS. A mingw preset on Linux;
+# windows-release on Windows (dumpbin, plus its stamp and libuv's native names).
+verify-imports preset=windows_release: (build preset)
+    {{ dev }} verify-imports {{ preset }}
+
+# Fetch the floor OSes' export tables (pinned sha256) into the cache, so the
+# tests that read the real tables run instead of skipping
+export-tables:
+    {{ dev }} export-tables
 
 # Build preset, then prove its binary is fully static: no dynamic deps
 # (readelf on Linux, dumpbin on Windows), no NSS calls in daemon sources, and
