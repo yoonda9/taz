@@ -37,6 +37,7 @@ just fmt            # apply all formatters
 just proto          # regenerate protobuf code after editing rpc/
 just win test       # push HEAD to a Windows VM clone, run `just test` there
 just verify-static  # build the release preset, prove the binary is fully static
+just verify-imports # check every import of a Windows artifact against its floor OS
 just release-bundle # build the release preset, write out/release/<artifact>
 just --list         # everything else
 ```
@@ -172,8 +173,8 @@ configure` starts a tree's CMake cache over when Conan's generated toolchain
 - `just test-c` — GoogleTest via ctest
 - `just test-prebuilt <preset>` — Windows only, no build: a cross-built mingw
   tree's C tests, format conformance test, pytest, SYSTEM lane and libuv suite
-  (`--libuv stock,legacy,forced`, default `legacy`; `--timeout` for the SYSTEM
-  lane; the other stages have fixed limits, `PREBUILT_STAGE_TIMEOUTS`)
+  (`--libuv stock,legacy,forced`, default `legacy,forced`; `--timeout` for the
+  SYSTEM lane; the other stages have fixed limits, `PREBUILT_STAGE_TIMEOUTS`)
 - `just lint-formats` — part of `just lint`: every printf conversion in the
   daemon must be one `daemon/tests/format_conformance.c` checks, and the
   daemon calls no Microsoft-only or other unchecked printf function
@@ -202,10 +203,30 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   run of `tazd --version`. Fails by design on a glibc preset such as
   `linux-release`. On a mingw preset it reads the PE with the toolchain's
   `llvm-readobj` instead: machine type, OS/subsystem stamp (5.0 i686, 5.2
-  x86_64), a system-DLL-only import set, none of the post-XP functions in
-  `TAZD_LEGACY_IMPORTS` or `LIBUV_LEGACY_IMPORTS` (nor the ANSI twin of one,
-  nor any `K32*` name) and DllCharacteristics exactly `0x8140` (i686) or
-  `0x8160` (x86_64); no docker smoke.
+  x86_64), a system-DLL-only import set and DllCharacteristics exactly
+  `0x8140` (i686) or `0x8160` (x86_64); no docker smoke. Which functions the
+  binary may import is `verify-imports`' judgement, not this recipe's.
+- `just verify-imports [preset]` — judges every import of a Windows release
+  artifact (ordinal and delay-load ones included) against the export table of
+  its floor OS, an allowlist: a DLL, name or ordinal the floor does not
+  export fails, naming the DLL, the function and the table. Floors:
+  `mingw-i686-release` Windows XP SP3 x86, `mingw-x86_64-release` Server 2003
+  / XP x64, `windows-release` Vista x64. Linux takes the mingw presets
+  (`llvm-readobj`, default `mingw-x86_64-release`); Windows takes
+  `windows-release` (`dumpbin`), where it also checks the PE stamp is 6.0 and
+  that the stock build still imports the 17 libuv post-XP functions in
+  `LIBUV_NATIVE_IMPORTS` (a fallback leaking into the `legacy_fallbacks=off`
+  build fails it). It prints each artifact's import count. The tables are
+  YY-Thunks' export dumps (MIT), fetched into `TAZ_CACHE_DIR` on first use
+  (or by `just export-tables`, which the tests that read them need) and
+  checked against the pinned sha256, never vendored. The table is the whole
+  judgement: a name the floor really exports passes, so the x86_64 build may
+  import `GetCurrentProcessorNumber`, `ReOpenFile`, `RegGetValueA/W` and
+  `NeedCurrentDirectoryForExePathA/W` (all on 2003 x64), and both may import
+  `SystemFunction036`; `just libuv-imports` still keeps libuv's libs to
+  `LIBUV_LEGACY_IMPORTS`.
+- `just libuv-patches check` — also a CI step (the Linux GCC job): the guard-only
+  proof described above.
 
 ## CI
 
@@ -229,9 +250,19 @@ as a workflow artifact
 (`taz-linux-x64` / `taz-windows-x64`) on every push — no GitHub Release is
 created.
 The mingw builds are a pair per arch: `windows-legacy-build` (Linux; also
-`just notices-check`) hands its test set to `windows-legacy-test`
-(`windows-2025`, `just test-prebuilt`), which uploads `taz-windows-x86` /
-`taz-windows-x64-legacy` only if every suite passed.
+`just notices-check`, `just verify-imports <preset>`) hands its test set,
+the legacy and the forced libuv runner, to `windows-legacy-test`
+(`windows-2025`, `just test-prebuilt --libuv legacy,forced`), which uploads
+`taz-windows-x86` / `taz-windows-x64-legacy` only if every suite passed.
+The `windows` matrix has a fourth entry, `windows-forced-legacy-debug`
+(`checks: [forced]`, a 40-minute job timeout through `matrix.timeout`): `test-c`,
+`test-py` and the SYSTEM lane against that build, and `just libuv-test forced`
+(libuv's own suite with its fallbacks forced, MSVC runner). The Windows release
+entry runs `just verify-imports windows-release` after `verify-static`, and the
+bundle waits for it; the Linux GCC job runs `just libuv-patches check` and
+fetches the export tables (`just export-tables`) before `just test`.
+All of these are ordinary steps: none is `continue-on-error` or skippable on a
+push.
 
 ## Pinned versions
 
@@ -251,6 +282,7 @@ Every version is exact and bumped by hand (no update bot). Where each lives:
 | nanopb                        | submodule commit                                              | check out a tag in it, then `just proto` |
 | musl toolchain (Bootlin)      | `tools/dev.py` `MUSL_TOOLCHAINS[<arch>]` `name` + `sha256`    | edit each arch's row (see below)         |
 | llvm-mingw toolchain          | `tools/dev.py` `MINGW_TOOLCHAIN` release + `sha256`           | edit both (see below)                    |
+| Floor-OS export tables        | `tools/dev.py` `YY_THUNKS_COMMIT` + each `EXPORTS_*` sha256   | edit the commit and the three digests    |
 
 A musl toolchain bump also updates `compiler.version` in all three
 `daemon/profiles/linux-musl{,-i686,-aarch64}` profiles and the musl section of
