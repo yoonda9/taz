@@ -1,0 +1,488 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: David Yoon <5332544+yoonda9@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:57:11 +0000
+Subject: [PATCH] win: look up GetNativeSystemInfo, the minidump functions and
+ GetAdaptersAddresses under the legacy option
+
+Windows 2000 has no GetNativeSystemInfo (src/win/thread.c,
+uv_thread_create_ex), GetProcessId (src/win/process.c, uv__kill) or
+GetAdaptersAddresses (src/win/util.c, uv_interface_addresses), and its
+dbghelp.dll may lack the minidump functions uv__kill uses, so importing
+them stops the program loading there.
+
+With the legacy option on (the pointers are in src/win/winapi.c and
+winapi.h):
+
+- the stack-size rounding reads the page size through GetSystemInfo when
+  GetNativeSystemInfo is missing. To read the pointer, uv_thread_create_ex
+  runs uv__once_init first, as uv_interface_addresses does under this
+  option, so a program that starts a thread with a stack size before any
+  loop exists gets libuv's process-wide initialisation at that point;
+- MiniDumpWriteDump, SymGetOptions and SymSetOptions are looked up in the
+  system directory's dbghelp.dll at the first dump attempt; if one of
+  them or GetProcessId is missing, the dump is skipped and the process is
+  still killed;
+- uv_interface_addresses returns UV_ENOTSUP without
+  GetAdaptersAddresses. The forced build keeps that one pointer, since
+  nothing replaces it.
+
+The upstream calls stay in the #else branches. The fallbacks are new
+code: libuv never supported Windows 2000, so there is no upstream code
+to take them from.
+
+Two TAZ-only Windows tests clear a looked-up pointer and check the
+fallback: taz_interface_addresses_without_iphlpapi (UV_ENOTSUP, empty
+list; on a host without the function the first call already takes it)
+and taz_thread_stack_size_without_native_system_info (a thread with a
+stack size still starts).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01HeCUyupCQavPdtz5zCgyZR
+---
+ src/win/process.c           | 79 +++++++++++++++++++++++++++++++++++--
+ src/win/thread.c            | 11 ++++++
+ src/win/util.c              | 15 +++++++
+ src/win/winapi.c            | 13 +++++-
+ src/win/winapi.h            | 12 ++++++
+ test/test-list.h            | 16 ++++++++
+ test/test-platform-output.c | 48 ++++++++++++++++++++++
+ test/test-thread.c          | 45 +++++++++++++++++++++
+ 8 files changed, 235 insertions(+), 4 deletions(-)
+
+diff --git a/src/win/process.c b/src/win/process.c
+index b1a8edf0079dd01a5b7c3339bb586a8e09d4b24d..7cf5f7946a26eea8ff47b54411514a9bda0188ab 100644
+--- a/src/win/process.c
++++ b/src/win/process.c
+@@ -1197,6 +1197,53 @@ int uv_spawn(uv_loop_t* loop,
+ }
+ 
+ 
++#if TAZ_LEGACY_FALLBACKS
++/* dbghelp.dll is loaded at the first dump attempt, not linked: Windows 2000's
++ * copy may lack these, and nothing else in the library needs it. */
++typedef BOOL (WINAPI *sMiniDumpWriteDump)
++    (HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
++     PMINIDUMP_EXCEPTION_INFORMATION, PMINIDUMP_USER_STREAM_INFORMATION,
++     PMINIDUMP_CALLBACK_INFORMATION);
++typedef DWORD (WINAPI *sSymGetOptions)
++    (VOID);
++typedef DWORD (WINAPI *sSymSetOptions)
++    (DWORD);
++
++static uv_once_t uv__dbghelp_guard = UV_ONCE_INIT;
++static sMiniDumpWriteDump pMiniDumpWriteDump;
++static sSymGetOptions pSymGetOptions;
++static sSymSetOptions pSymSetOptions;
++
++
++static void uv__dbghelp_init(void) {
++  HMODULE dbghelp_module;
++
++  dbghelp_module = uv__load_system_library(L"dbghelp.dll");
++  if (dbghelp_module != NULL) {
++    pMiniDumpWriteDump = (sMiniDumpWriteDump)
++        GetProcAddress(dbghelp_module, "MiniDumpWriteDump");
++    pSymGetOptions = (sSymGetOptions)
++        GetProcAddress(dbghelp_module, "SymGetOptions");
++    pSymSetOptions = (sSymSetOptions)
++        GetProcAddress(dbghelp_module, "SymSetOptions");
++  }
++#if TAZ_FORCE_LEGACY
++  pMiniDumpWriteDump = NULL;
++  pSymGetOptions = NULL;
++  pSymSetOptions = NULL;
++#endif
++}
++
++
++static int uv__dbghelp_resolved(void) {
++  uv_once(&uv__dbghelp_guard, uv__dbghelp_init);
++  return pMiniDumpWriteDump != NULL &&
++         pSymGetOptions != NULL &&
++         pSymSetOptions != NULL;
++}
++
++
++#endif
+ static int uv__kill(HANDLE process_handle, int signum) {
+   if (signum < 0 || signum >= NSIG) {
+     return UV_EINVAL;
+@@ -1210,13 +1257,16 @@ static int uv__kill(HANDLE process_handle, int signum) {
+    * to create it, to match behavior with WER itself.
+    * [0]: https://learn.microsoft.com/en-us/windows/win32/wer/collecting-user-mode-dumps */
+ #if TAZ_LEGACY_FALLBACKS
+-  /* Skip the dump when the registry, shell or file-info API is missing.
+-   * uv_kill can run before any loop exists, so resolve the pointers first. */
++  /* Skip the dump when the registry, shell, file-info, process-id or minidump
++   * API is missing. uv_kill can run before any loop exists, so resolve the
++   * pointers first. */
+   uv__once_init();
+   if (signum == SIGQUIT &&
+       pRegGetValueW != NULL &&
+       pSHGetKnownFolderPath != NULL &&
+-      pSetFileInformationByHandle != NULL) {
++      pSetFileInformationByHandle != NULL &&
++      pGetProcessId != NULL &&
++      uv__dbghelp_resolved()) {
+ #else
+   if (signum == SIGQUIT) {
+ #endif
+@@ -1228,7 +1278,11 @@ static int uv__kill(HANDLE process_handle, int signum) {
+     GetModuleBaseNameW(process_handle, NULL, &basename[0], sizeof(basename));
+ 
+     /* Get PID of target process. */
++#if TAZ_LEGACY_FALLBACKS
++    pid = pGetProcessId(process_handle);
++#else
+     pid = GetProcessId(process_handle);
++#endif
+ 
+     /* Get LocalDumps directory path. */
+     ret = RegOpenKeyExW(
+@@ -1346,8 +1400,13 @@ static int uv__kill(HANDLE process_handle, int signum) {
+ #endif
+ 
+         /* Tell wine to dump ELF modules as well. */
++#if TAZ_LEGACY_FALLBACKS
++        sym_options = pSymGetOptions();
++        pSymSetOptions(sym_options | 0x40000000);
++#else
+         sym_options = SymGetOptions();
+         SymSetOptions(sym_options | 0x40000000);
++#endif
+ 
+ /* MiniDumpWithAvxXStateContext might be undef in server2012r2 or mingw < 12 */
+ #ifndef MiniDumpWithAvxXStateContext
+@@ -1359,6 +1418,15 @@ static int uv__kill(HANDLE process_handle, int signum) {
+                        MiniDumpIgnoreInaccessibleMemory |
+                        MiniDumpWithAvxXStateContext;
+ 
++#if TAZ_LEGACY_FALLBACKS
++        if (pMiniDumpWriteDump(process_handle,
++                               pid,
++                               hDumpFile,
++                               dump_options,
++                               NULL,
++                               NULL,
++                               NULL)) {
++#else
+         if (MiniDumpWriteDump(process_handle,
+                               pid,
+                               hDumpFile,
+@@ -1366,6 +1434,7 @@ static int uv__kill(HANDLE process_handle, int signum) {
+                               NULL,
+                               NULL,
+                               NULL)) {
++#endif
+           /* Don't delete the file on close if we successfully wrote it out. */
+           FILE_DISPOSITION_INFO DontDeleteOnClose = { FALSE };
+ #if TAZ_LEGACY_FALLBACKS
+@@ -1380,7 +1449,11 @@ static int uv__kill(HANDLE process_handle, int signum) {
+                                      sizeof(DontDeleteOnClose));
+ #endif
+         }
++#if TAZ_LEGACY_FALLBACKS
++        pSymSetOptions(sym_options);
++#else
+         SymSetOptions(sym_options);
++#endif
+         CloseHandle(hDumpFile);
+       }
+     }
+diff --git a/src/win/thread.c b/src/win/thread.c
+index 75f62e908377bc15833759ad5917c21f5a146353..c46d718493961caf48f37cb8cf9c667ebb3b9617 100644
+--- a/src/win/thread.c
++++ b/src/win/thread.c
+@@ -168,7 +168,18 @@ int uv_thread_create_ex(uv_thread_t* tid,
+       params->flags & UV_THREAD_HAS_STACK_SIZE ? params->stack_size : 0;
+ 
+   if (stack_size != 0) {
++#if TAZ_LEGACY_FALLBACKS
++    /* Windows 2000 has no GetNativeSystemInfo. Only the page size is read,
++     * which GetSystemInfo reports too. A thread can be started before any loop
++     * exists, so resolve the pointers first. */
++    uv__once_init();
++    if (pGetNativeSystemInfo != NULL)
++      pGetNativeSystemInfo(&sysinfo);
++    else
++      GetSystemInfo(&sysinfo);
++#else
+     GetNativeSystemInfo(&sysinfo);
++#endif
+     pagesize = (size_t)sysinfo.dwPageSize;
+     /* Round up to the nearest page boundary. */
+     stack_size = (stack_size + pagesize - 1) &~ (pagesize - 1);
+diff --git a/src/win/util.c b/src/win/util.c
+index 1f22ef9f8787f65d4df506cb188095b899e42fe9..badda3d66f2bc3ba6bf0502e5aa5da21699806d1 100644
+--- a/src/win/util.c
++++ b/src/win/util.c
+@@ -809,6 +809,13 @@ int uv_interface_addresses(uv_interface_address_t** addresses_ptr,
+   *addresses_ptr = NULL;
+   *count_ptr = 0;
+ 
++#if TAZ_LEGACY_FALLBACKS
++  /* Windows 2000 has no GetAdaptersAddresses. */
++  uv__once_init();
++  if (pGetAdaptersAddresses == NULL)
++    return UV_ENOTSUP;
++
++#endif
+   flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+     GAA_FLAG_SKIP_DNS_SERVER;
+ #if TAZ_LEGACY_FALLBACKS
+@@ -828,11 +835,19 @@ int uv_interface_addresses(uv_interface_address_t** addresses_ptr,
+     /* If win_address_buf is 0, then GetAdaptersAddresses will fail with.
+      * ERROR_BUFFER_OVERFLOW, and the required buffer size will be stored in
+      * win_address_buf_size. */
++#if TAZ_LEGACY_FALLBACKS
++    r = pGetAdaptersAddresses(AF_UNSPEC,
++                              flags,
++                              NULL,
++                              win_address_buf,
++                              &win_address_buf_size);
++#else
+     r = GetAdaptersAddresses(AF_UNSPEC,
+                              flags,
+                              NULL,
+                              win_address_buf,
+                              &win_address_buf_size);
++#endif
+ 
+     if (r == ERROR_SUCCESS)
+       break;
+diff --git a/src/win/winapi.c b/src/win/winapi.c
+index 81a87fd12847d1eeb668db534d1480834101453e..fd7ecc01c69caf0ab77b64dffc91ae71c6d46154 100644
+--- a/src/win/winapi.c
++++ b/src/win/winapi.c
+@@ -71,11 +71,14 @@ sGetQueuedCompletionStatusEx pGetQueuedCompletionStatusEx;
+ sCancelIoEx pCancelIoEx;
+ sSetFileCompletionNotificationModes pSetFileCompletionNotificationModes;
+ sRtlUpcaseUnicodeChar pRtlUpcaseUnicodeChar;
++sGetNativeSystemInfo pGetNativeSystemInfo;
++sGetProcessId pGetProcessId;
++sGetAdaptersAddresses pGetAdaptersAddresses;
+ 
+ /* LoadLibrary from the system directory only: XP has no
+  * LOAD_LIBRARY_SEARCH_SYSTEM32, and a bare DLL name would search the
+  * application and current directories first. */
+-static HMODULE uv__load_system_library(const WCHAR* name) {
++HMODULE uv__load_system_library(const WCHAR* name) {
+   WCHAR path[MAX_PATH];
+   UINT length;
+   UINT i;
+@@ -228,6 +231,8 @@ void uv__winapi_init(void) {
+       uv_fatal_error(GetLastError(), "GetModuleHandleA");
+     }
+     pGetTickCount64 = (sGetTickCount64) GetProcAddress(kernel32_module, "GetTickCount64");
++    pGetNativeSystemInfo = (sGetNativeSystemInfo) GetProcAddress(kernel32_module, "GetNativeSystemInfo");
++    pGetProcessId = (sGetProcessId) GetProcAddress(kernel32_module, "GetProcessId");
+     pGetSystemTimePreciseAsFileTime = (sGetSystemTimePreciseAsFileTime) GetProcAddress(kernel32_module, "GetSystemTimePreciseAsFileTime");
+     pGetCurrentProcessorNumber = (sGetCurrentProcessorNumber) GetProcAddress(kernel32_module, "GetCurrentProcessorNumber");
+     pCompareStringOrdinal = (sCompareStringOrdinal) GetProcAddress(kernel32_module, "CompareStringOrdinal");
+@@ -269,6 +274,8 @@ void uv__winapi_init(void) {
+           GetProcAddress(iphlpapi_module, "ConvertInterfaceIndexToLuid");
+       pConvertInterfaceLuidToNameW = (sConvertInterfaceLuidToNameW)
+           GetProcAddress(iphlpapi_module, "ConvertInterfaceLuidToNameW");
++      pGetAdaptersAddresses = (sGetAdaptersAddresses)
++          GetProcAddress(iphlpapi_module, "GetAdaptersAddresses");
+     }
+ 
+     shell32_module = GetModuleHandleA("shell32.dll");
+@@ -305,6 +312,10 @@ void uv__winapi_init(void) {
+   pGetQueuedCompletionStatusEx = NULL;
+   pCancelIoEx = NULL;
+   pSetFileCompletionNotificationModes = NULL;
++  pGetNativeSystemInfo = NULL;
++  pGetProcessId = NULL;
++  /* pGetAdaptersAddresses stays: it has no replacement, so forcing it would
++   * only turn interface enumeration off. */
+ #endif
+ #endif
+ }
+diff --git a/src/win/winapi.h b/src/win/winapi.h
+index cd8b0e66a6efb245ca9465722578f47d00b1c01e..dcec69f96c4e5c2c69781c74200fd197da356770 100644
+--- a/src/win/winapi.h
++++ b/src/win/winapi.h
+@@ -4875,6 +4875,12 @@ typedef BOOL (WINAPI *sSetFileCompletionNotificationModes)
+     (HANDLE, UCHAR);
+ typedef WCHAR (NTAPI *sRtlUpcaseUnicodeChar)
+     (WCHAR);
++typedef VOID (WINAPI *sGetNativeSystemInfo)
++    (LPSYSTEM_INFO);
++typedef DWORD (WINAPI *sGetProcessId)
++    (HANDLE);
++typedef ULONG (WINAPI *sGetAdaptersAddresses)
++    (ULONG, ULONG, PVOID, PVOID, PULONG);
+ 
+ extern sGetTickCount64 pGetTickCount64;
+ extern sGetSystemTimePreciseAsFileTime pGetSystemTimePreciseAsFileTime;
+@@ -4898,6 +4904,12 @@ extern sGetQueuedCompletionStatusEx pGetQueuedCompletionStatusEx;
+ extern sCancelIoEx pCancelIoEx;
+ extern sSetFileCompletionNotificationModes pSetFileCompletionNotificationModes;
+ extern sRtlUpcaseUnicodeChar pRtlUpcaseUnicodeChar;
++extern sGetNativeSystemInfo pGetNativeSystemInfo;
++extern sGetProcessId pGetProcessId;
++extern sGetAdaptersAddresses pGetAdaptersAddresses;
++
++/* LoadLibrary from the system directory only. */
++HMODULE uv__load_system_library(const WCHAR* name);
+ 
+ /* FileStandardInfo through GetFileInformationByHandleEx, or through
+  * NtQueryInformationFile where that is missing. Sets the last error. */
+diff --git a/test/test-list.h b/test/test-list.h
+index ab53ababb4d8f6546e97c2c513976f1fa2d020c5..4c204e139f927eebbc464d324417314dcb8e121f 100644
+--- a/test/test-list.h
++++ b/test/test-list.h
+@@ -22,6 +22,11 @@
+ #include "uv.h"
+ 
+ TEST_DECLARE   (platform_output)
++#if TAZ_LEGACY_FALLBACKS
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++TEST_DECLARE   (taz_interface_addresses_without_iphlpapi)
++#endif
++#endif
+ TEST_DECLARE   (close_order)
+ TEST_DECLARE   (run_once)
+ TEST_DECLARE   (run_nowait)
+@@ -491,6 +496,9 @@ TEST_DECLARE   (taz_sync_handles_balanced)
+ TEST_DECLARE   (taz_rwlock_readers_share)
+ TEST_DECLARE   (taz_cond_handoff)
+ TEST_DECLARE   (taz_barrier_rounds)
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++TEST_DECLARE   (taz_thread_stack_size_without_native_system_info)
++#endif
+ #endif
+ TEST_DECLARE   (thread_equal)
+ TEST_DECLARE   (thread_affinity)
+@@ -607,6 +615,11 @@ TEST_DECLARE  (metrics_idle_time_zero)
+ 
+ TASK_LIST_START
+   TEST_ENTRY_CUSTOM (platform_output, 0, 1, 5000)
++#if TAZ_LEGACY_FALLBACKS
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++  TEST_ENTRY  (taz_interface_addresses_without_iphlpapi)
++#endif
++#endif
+ 
+   TEST_ENTRY  (test_macros)
+   TEST_ENTRY  (close_order)
+@@ -1227,6 +1240,9 @@ TASK_LIST_START
+   TEST_ENTRY  (taz_rwlock_readers_share)
+   TEST_ENTRY  (taz_cond_handoff)
+   TEST_ENTRY  (taz_barrier_rounds)
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++  TEST_ENTRY  (taz_thread_stack_size_without_native_system_info)
++#endif
+ #endif
+   TEST_ENTRY  (thread_equal)
+   TEST_ENTRY  (thread_affinity)
+diff --git a/test/test-platform-output.c b/test/test-platform-output.c
+index 06a8e484dd78ec1ddf848e70af731080d9da0ed0..07dd1c15232452e06fee4372eff746cf696157c9 100644
+--- a/test/test-platform-output.c
++++ b/test/test-platform-output.c
+@@ -257,3 +257,51 @@ TEST_IMPL(platform_output) {
+ 
+   return 0;
+ }
++#if TAZ_LEGACY_FALLBACKS
++/* Static library only: the shared one does not export the pointers. */
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++
++
++#include "../src/win/winapi.h"
++
++
++/* What Windows 2000 sees: without GetAdaptersAddresses the call reports that it
++ * is not supported and hands back an empty list.
++ */
++TEST_IMPL(taz_interface_addresses_without_iphlpapi) {
++  uv_interface_address_t* addresses;
++  sGetAdaptersAddresses saved;
++  int count;
++  int err;
++
++  /* The first call resolves the pointers, so clearing one sticks. A host
++   * without GetAdaptersAddresses takes the fallback on this call already.
++   */
++  err = uv_interface_addresses(&addresses, &count);
++  saved = pGetAdaptersAddresses;
++  if (saved == NULL) {
++    ASSERT_EQ(UV_ENOTSUP, err);
++  } else {
++    ASSERT_OK(err);
++    uv_free_interface_addresses(addresses, count);
++  }
++
++  pGetAdaptersAddresses = NULL;
++  addresses = (uv_interface_address_t*) &count;
++  count = -1;
++  err = uv_interface_addresses(&addresses, &count);
++  pGetAdaptersAddresses = saved;
++
++  ASSERT_EQ(UV_ENOTSUP, err);
++  ASSERT_OK(count);
++  ASSERT_NULL(addresses);
++
++  if (saved != NULL) {
++    ASSERT_OK(uv_interface_addresses(&addresses, &count));
++    uv_free_interface_addresses(addresses, count);
++  }
++  return 0;
++}
++
++#endif  /* _WIN32 && !USING_UV_SHARED */
++#endif  /* TAZ_LEGACY_FALLBACKS */
+diff --git a/test/test-thread.c b/test/test-thread.c
+index 2e019c2d48d2a8e692590a6535133c3fde3397ca..80cd77df3e8b81ea9e667fdca4c1c7ebe06dedfc 100644
+--- a/test/test-thread.c
++++ b/test/test-thread.c
+@@ -365,3 +365,48 @@ TEST_IMPL(taz_once_race) {
+ }
+ 
+ #endif  /* TAZ_LEGACY_FALLBACKS */
++#if TAZ_LEGACY_FALLBACKS
++/* Static library only: the shared one does not export the pointers. */
++#if defined(_WIN32) && !defined(USING_UV_SHARED)
++
++
++#include "../src/win/winapi.h"
++
++
++static void taz_set_flag(void* arg) {
++  *(int*) arg = 1;
++}
++
++
++static void taz_run_stack_size_thread(void) {
++  uv_thread_options_t options;
++  uv_thread_t thread;
++  int ran;
++
++  ran = 0;
++  options.flags = UV_THREAD_HAS_STACK_SIZE;
++  options.stack_size = 1024 * 1024;
++  ASSERT_OK(uv_thread_create_ex(&thread, &options, taz_set_flag, &ran));
++  ASSERT_OK(uv_thread_join(&thread));
++  ASSERT_EQ(1, ran);
++}
++
++
++/* A stack size is rounded to the page size, which is read through GetSystemInfo
++ * where GetNativeSystemInfo is missing.
++ */
++TEST_IMPL(taz_thread_stack_size_without_native_system_info) {
++  sGetNativeSystemInfo saved;
++
++  /* The first thread resolves the pointers, so clearing one sticks. */
++  taz_run_stack_size_thread();
++
++  saved = pGetNativeSystemInfo;
++  pGetNativeSystemInfo = NULL;
++  taz_run_stack_size_thread();
++  pGetNativeSystemInfo = saved;
++  return 0;
++}
++
++#endif  /* _WIN32 && !USING_UV_SHARED */
++#endif  /* TAZ_LEGACY_FALLBACKS */

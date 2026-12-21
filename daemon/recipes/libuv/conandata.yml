@@ -52,3 +52,6 @@ patches:
     - patch_file: patches/0016-win-_snwprintf-for-the-minidump-paths-under-the-lega.patch
       patch_description: "win: _snwprintf for the minidump paths under the legacy option"
       patch_type: portability
+    - patch_file: patches/0017-win-look-up-GetNativeSystemInfo-the-minidump-functio.patch
+      patch_description: "win: look up GetNativeSystemInfo, the minidump functions and GetAdaptersAddresses under the legacy option"
+      patch_type: portability

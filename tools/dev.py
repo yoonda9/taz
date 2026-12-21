@@ -25,7 +25,8 @@ Subcommands:
                          daemon/build/PRESET/libuv-test/ and Windows runs that
                          prebuilt runner (logs in out/libuv-test/PRESET/)
     libuv-imports VARIANT   dumpbin the built libuv.lib (Windows) and fail on post-XP
-                         imports (legacy/forced) or a missing modern import (stock);
+                         or post-2000 imports (legacy/forced) or a missing
+                         modern import (stock);
                          also fails if legacy/forced still names a sync primitive
                          or the scan finds one missing from stock
     deps PRESET          conan install (preset's profiles, daemon/conan.lock)
@@ -2570,11 +2571,12 @@ def cmd_libuv_test(
 
 
 # ---------------------------------------------------------------------------
-# libuv static lib: post-XP imports (just libuv-imports, Windows only)
+# libuv static lib: post-XP and post-2000 imports (just libuv-imports)
 # ---------------------------------------------------------------------------
-# Every post-XP function the legacy libs must not import: the ones the patches
-# look up at runtime, the sync functions their compile-time fallbacks replace,
-# and the K32 names that PSAPI_VERSION=1 maps to psapi.dll's XP-era exports.
+# Every post-XP function, and every one Windows 2000 lacks, that the legacy libs
+# must not import: the ones the patches look up at runtime, the sync functions
+# their compile-time fallbacks replace, and the K32 names that PSAPI_VERSION=1
+# maps to psapi.dll's XP-era exports.
 LIBUV_LEGACY_IMPORTS: frozenset[str] = frozenset(
     {
         "GetTickCount64",
@@ -2614,6 +2616,14 @@ LIBUV_LEGACY_IMPORTS: frozenset[str] = frozenset(
         "K32GetModuleBaseNameW",
         # msvcrt.dll: XP's does not export it.
         "_snwprintf_s",
+        # Windows 2000 does not export these.
+        "GetNativeSystemInfo",
+        "GetProcessId",
+        # Looked up in system32's dbghelp.dll and iphlpapi.dll at run time.
+        "MiniDumpWriteDump",
+        "SymGetOptions",
+        "SymSetOptions",
+        "GetAdaptersAddresses",
     }
 )
 # The SRW-lock, condition-variable and InitOnce functions. The legacy fallbacks
@@ -4803,6 +4813,7 @@ LIBUV_NATIVE_IMPORTS: dict[tuple[str, str], str] = {
     ("kernel32.dll", "GetFinalPathNameByHandleW"): "fs realpath",
     ("kernel32.dll", "GetNamedPipeClientProcessId"): "pipe peer pid",
     ("kernel32.dll", "GetNamedPipeServerProcessId"): "pipe peer pid",
+    ("kernel32.dll", "GetNativeSystemInfo"): "thread stack page size",
     ("kernel32.dll", "GetQueuedCompletionStatusEx"): "the native poller",
     ("kernel32.dll", "InitOnceExecuteOnce"): "one-time initialisation",
     ("kernel32.dll", "InitializeConditionVariable"): "condition variable",

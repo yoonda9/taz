@@ -3899,6 +3899,25 @@ def test_snwprintf_s_is_a_stock_import_the_legacy_libs_drop() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        "GetNativeSystemInfo",
+        "GetProcessId",
+        "MiniDumpWriteDump",
+        "SymGetOptions",
+        "SymSetOptions",
+        "GetAdaptersAddresses",
+    ],
+)
+def test_judge_libuv_imports_legacy_rejects_what_windows_2000_lacks(
+    name: str,
+) -> None:
+    assert dev.judge_libuv_imports("legacy", ALWAYS | {name}) == [
+        f"legacy lib still imports {name}"
+    ]
+
+
 def test_libuv_lib_names_finds_names_embedded_in_bytes() -> None:
     data = b"\x00InitializeSRWLock\x00junk\x00WakeConditionVariable\x00"
     assert dev.libuv_lib_names(data, dev.LIBUV_LEGACY_SYNC_NAMES) == {
@@ -6701,8 +6720,20 @@ def test_judge_msvc_stamp() -> None:
 
 
 def test_native_imports_pass_the_recorded_msvc_set() -> None:
-    assert len(dev.LIBUV_NATIVE_IMPORTS) == 17
+    assert len(dev.LIBUV_NATIVE_IMPORTS) == 18
     assert dev.judge_native_imports(_recorded_imports("taz-windows-x64")) == []
+
+
+def test_native_imports_name_the_stock_page_size_lookup_when_missing() -> None:
+    imports = [
+        i
+        for i in _recorded_imports("taz-windows-x64")
+        if i.name != "GetNativeSystemInfo"
+    ]
+    errors = dev.judge_native_imports(imports)
+    assert len(errors) == 1
+    assert errors[0].startswith("kernel32.dll!GetNativeSystemInfo is not")
+    assert "page size" in errors[0]
 
 
 def test_native_imports_name_a_missing_import_and_its_reason() -> None:

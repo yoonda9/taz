@@ -214,7 +214,7 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   / XP x64, `windows-release` Vista x64. Linux takes the mingw presets
   (`llvm-readobj`, default `mingw-x86_64-release`); Windows takes
   `windows-release` (`dumpbin`), where it also checks the PE stamp is 6.0 and
-  that the stock build still imports the 17 libuv post-XP functions in
+  that the stock build still imports the 18 libuv functions in
   `LIBUV_NATIVE_IMPORTS` (a fallback leaking into the `legacy_fallbacks=off`
   build fails it). It prints each artifact's import count. The tables are
   YY-Thunks' export dumps (MIT), fetched into `TAZ_CACHE_DIR` on first use
