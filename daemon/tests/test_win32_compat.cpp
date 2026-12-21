@@ -27,6 +27,7 @@ const ProcName kProcs[] = {
     {TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE, "UpdateProcThreadAttribute"},
     {TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST,
      "DeleteProcThreadAttributeList"},
+    {TAZ_WIN32_GET_PROCESS_ID, "GetProcessId"},
 };
 
 static_assert(sizeof(kProcs) / sizeof(kProcs[0]) == TAZ_WIN32_PROC_COUNT,

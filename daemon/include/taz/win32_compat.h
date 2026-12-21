@@ -26,6 +26,7 @@ extern "C"
         TAZ_WIN32_INITIALIZE_PROC_THREAD_ATTRIBUTE_LIST,
         TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE,
         TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST,
+        TAZ_WIN32_GET_PROCESS_ID,
         TAZ_WIN32_PROC_COUNT
     } taz_win32_proc_id_t;
 
@@ -57,6 +58,12 @@ extern "C"
      * PROCESS_QUERY_INFORMATION and PROCESS_VM_READ). Returns the length, or
      * 0 if the path cannot be had whole. Safe from any thread. */
     DWORD taz_win32_process_image_path(HANDLE process, WCHAR *path, DWORD size);
+
+    /* The pid of process: GetProcessId, or ntdll's
+     * NtQueryInformationProcess(ProcessBasicInformation) where that is missing.
+     * Returns 0 if the handle is not a process or cannot be queried. Safe from
+     * any thread. */
+    DWORD taz_win32_process_id(HANDLE process);
 
     /* Test-only: makes taz_win32_at_least answer as NT major.minor, in a
      * forced-fallbacks build too; a negative major clears. Not synchronised;

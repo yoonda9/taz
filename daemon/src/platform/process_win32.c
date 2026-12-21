@@ -299,7 +299,7 @@ static void win32_fill_entry_usage(HANDLE h_process, taz_process_entry_t *entry)
  * opens process P. Returns 1 when h_process is the process numbered pid. */
 static int win32_handle_matches_pid(HANDLE h_process, uint32_t pid)
 {
-    return GetProcessId(h_process) == (DWORD)pid;
+    return taz_win32_process_id(h_process) == (DWORD)pid;
 }
 
 int taz_process_enumerate(const char *filter, taz_process_list_t *out,

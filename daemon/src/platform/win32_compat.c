@@ -3,10 +3,14 @@
 #include <string.h>
 
 #include <psapi.h>
+#include <winternl.h>
 
 typedef BOOL(WINAPI *query_full_process_image_name_fn_t)(HANDLE, DWORD, LPWSTR,
                                                          PDWORD);
 typedef LONG(WINAPI *rtl_get_version_fn_t)(PRTL_OSVERSIONINFOW);
+typedef DWORD(WINAPI *get_process_id_fn_t)(HANDLE);
+typedef LONG(WINAPI *nt_query_information_process_fn_t)(HANDLE, ULONG, PVOID,
+                                                        ULONG, PULONG);
 
 /* What a forced-fallbacks build claims to run on: Windows XP. */
 static const DWORD FORCED_MAJOR = 5U;
@@ -38,6 +42,7 @@ typedef union
 } proc_slot_t;
 
 static PVOID volatile g_proc_cache[TAZ_WIN32_PROC_COUNT];
+static PVOID volatile g_nt_query_cache;
 static char g_absent;
 
 static const char *const PROC_NAMES[TAZ_WIN32_PROC_COUNT] = {
@@ -50,6 +55,7 @@ static const char *const PROC_NAMES[TAZ_WIN32_PROC_COUNT] = {
     [TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE] = "UpdateProcThreadAttribute",
     [TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST] =
         "DeleteProcThreadAttributeList",
+    [TAZ_WIN32_GET_PROCESS_ID] = "GetProcessId",
 };
 
 bool taz_win32_fallbacks_forced(void)
@@ -111,6 +117,31 @@ bool taz_win32_at_least(DWORD major, DWORD minor)
     return have_minor >= minor;
 }
 
+/* The function name in module, or NULL, looked up once into cache. Two
+ * threads may both look it up; they find the same function, so which one
+ * publishes does not matter. */
+static FARPROC cached_proc(PVOID volatile *cache, const wchar_t *module,
+                           const char *name)
+{
+    proc_slot_t slot;
+    slot.object = InterlockedCompareExchangePointer(cache, NULL, NULL);
+    if (slot.object == NULL)
+    {
+        HMODULE handle = GetModuleHandleW(module);
+        slot.function = handle != NULL ? GetProcAddress(handle, name) : NULL;
+        if (slot.function == NULL)
+        {
+            slot.object = &g_absent;
+        }
+        (void)InterlockedCompareExchangePointer(cache, slot.object, NULL);
+    }
+    if (slot.object == &g_absent)
+    {
+        return NULL;
+    }
+    return slot.function;
+}
+
 FARPROC taz_win32_proc(taz_win32_proc_id_t id)
 {
     if (id < 0 || id >= TAZ_WIN32_PROC_COUNT)
@@ -124,28 +155,7 @@ FARPROC taz_win32_proc(taz_win32_proc_id_t id)
         return NULL;
     }
 
-    /* Two threads may both look it up; they find the same function, so which
-     * one publishes does not matter. */
-    proc_slot_t slot;
-    slot.object =
-        InterlockedCompareExchangePointer(&g_proc_cache[id], NULL, NULL);
-    if (slot.object == NULL)
-    {
-        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
-        slot.function =
-            kernel32 != NULL ? GetProcAddress(kernel32, PROC_NAMES[id]) : NULL;
-        if (slot.function == NULL)
-        {
-            slot.object = &g_absent;
-        }
-        (void)InterlockedCompareExchangePointer(&g_proc_cache[id], slot.object,
-                                                NULL);
-    }
-    if (slot.object == &g_absent)
-    {
-        return NULL;
-    }
-    return slot.function;
+    return cached_proc(&g_proc_cache[id], L"kernel32.dll", PROC_NAMES[id]);
 }
 
 DWORD taz_win32_process_query_access(int need_vm_read)
@@ -173,6 +183,31 @@ DWORD taz_win32_process_image_path(HANDLE process, WCHAR *path, DWORD size)
      * looks the same and is given up too. */
     DWORD length = GetModuleFileNameExW(process, NULL, path, size);
     return length + 1U < size ? length : 0U;
+}
+
+DWORD taz_win32_process_id(HANDLE process)
+{
+    get_process_id_fn_t get_process_id =
+        (get_process_id_fn_t)taz_win32_proc(TAZ_WIN32_GET_PROCESS_ID);
+    if (get_process_id != NULL)
+    {
+        return get_process_id(process);
+    }
+
+    nt_query_information_process_fn_t query =
+        (nt_query_information_process_fn_t)cached_proc(
+            &g_nt_query_cache, L"ntdll.dll", "NtQueryInformationProcess");
+    if (query == NULL)
+    {
+        return 0U;
+    }
+    PROCESS_BASIC_INFORMATION info;
+    (void)memset(&info, 0, sizeof(info));
+    if (query(process, ProcessBasicInformation, &info, sizeof(info), NULL) < 0)
+    {
+        return 0U;
+    }
+    return (DWORD)info.UniqueProcessId;
 }
 
 void taz_win32_set_version_for_tests(int major, int minor)

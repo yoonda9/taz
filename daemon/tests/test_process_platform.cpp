@@ -828,6 +828,7 @@ class ProcessWin32FallbackTest : public ProcessSpawnTest
         taz_win32_set_version_for_tests(-1, 0);
         taz_win32_set_missing_for_tests(
             TAZ_WIN32_QUERY_FULL_PROCESS_IMAGE_NAME_W, -1);
+        taz_win32_set_missing_for_tests(TAZ_WIN32_GET_PROCESS_ID, -1);
         ProcessSpawnTest::TearDown();
     }
 };
@@ -871,6 +872,44 @@ TEST_F(ProcessWin32FallbackTest, InspectAndSampleNameSelfWithoutQueryFull)
     ASSERT_EQ(taz_process_watch_sample(&watch, &sample, &code, &detail), 0);
     EXPECT_EQ(sample.info.name, ExpectedSelfName());
     taz_process_watch_close(&watch);
+}
+
+TEST_F(ProcessWin32FallbackTest, ProcessIdWithAndWithoutGetProcessId)
+{
+    uv_process_t process{};
+    SpawnOutcome outcome;
+    const uint32_t pid = SpawnSleeper(Loop(), &process, &outcome);
+    ASSERT_NE(pid, 0U);
+    HANDLE child = OpenProcess(taz_win32_process_query_access(0), FALSE,
+                               static_cast<DWORD>(pid));
+    EXPECT_NE(child, nullptr);
+
+    for (const int missing : {0, 1})
+    {
+        SCOPED_TRACE(missing);
+        taz_win32_set_missing_for_tests(TAZ_WIN32_GET_PROCESS_ID, missing);
+        EXPECT_EQ(taz_win32_process_id(GetCurrentProcess()),
+                  GetCurrentProcessId());
+        if (child != nullptr)
+        {
+            EXPECT_EQ(taz_win32_process_id(child), static_cast<DWORD>(pid));
+        }
+        // A thread handle is not a process.
+        EXPECT_EQ(taz_win32_process_id(GetCurrentThread()), 0U);
+    }
+
+    if (child != nullptr)
+    {
+        (void)CloseHandle(child);
+    }
+    taz_v1_ErrorCode code = taz_v1_ErrorCode_ERROR_CODE_UNKNOWN;
+    const char *detail = nullptr;
+    EXPECT_EQ(taz_process_kill(pid, 0, &code, &detail), 0);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
+    EXPECT_TRUE(outcome.called);
+
+    uv_close(reinterpret_cast<uv_handle_t *>(&process), nullptr);
+    ASSERT_EQ(uv_run(Loop(), UV_RUN_DEFAULT), 0);
 }
 
 // Before Vista the full query right replaces the limited one; a modern host
