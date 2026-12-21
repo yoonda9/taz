@@ -111,13 +111,14 @@ clean:
     {{ dev }} clean
 
 # Build preset, then judge every import of its binary (ordinal and delay-load
-# ones too) against the export table of its floor OS. A mingw preset on Linux;
-# windows-release on Windows (dumpbin, plus its stamp and libuv's native names).
+# ones too) against the export table of each of its floor OSes. A mingw preset
+# on Linux, which is also scanned for keyed-event names; windows-release on
+# Windows (dumpbin, plus its stamp and libuv's native names).
 verify-imports preset=windows_release: (build preset)
     {{ dev }} verify-imports {{ preset }}
 
-# Fetch the floor OSes' export tables (pinned sha256) into the cache, so the
-# tests that read the real tables run instead of skipping
+# Fetch the floor OSes' export tables and mingw-w64's import definitions (pinned
+# sha256) into the cache, so the tests that read them run instead of skipping
 export-tables:
     {{ dev }} export-tables
 

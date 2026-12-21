@@ -6080,29 +6080,55 @@ def _point_table_at(monkeypatch: pytest.MonkeyPatch, table: Any, source: Path) -
 
 def test_export_table_pins() -> None:
     assert dev.YY_THUNKS_COMMIT == "34cef89dbe0609cc9e15f61c22f3e1981a6db279"
-    assert {k: v.file for k, v in dev.IMPORT_FLOORS.items()} == {
-        "mingw-i686-release": "x86/5.1.2600.txt",
-        "mingw-x86_64-release": "x64/5.2.3790.txt",
-        "windows-release": "x64/6.0.6000.txt",
+    assert {k: [f.label for f in v] for k, v in dev.IMPORT_FLOORS.items()} == {
+        "mingw-i686-release": [
+            "Windows 2000 SP4 x86 (derived from mingw-w64 d3ebccee)",
+            "Windows XP SP3 x86 (YY-Thunks 5.1.2600)",
+        ],
+        "mingw-x86_64-release": ["Windows Server 2003 / XP x64 (YY-Thunks 5.2.3790)"],
+        "windows-release": ["Windows Vista x64 (YY-Thunks 6.0.6000)"],
     }
-    assert [t.sha256 for t in dev.IMPORT_FLOORS.values()] == [
-        "3b050a47046c6a0ee8b48222f8c4bff842739dbcf02c61f195f4a451e1691d6f",
-        "72c1f42e6fcaa13a6d847390229e38bd1625a94a597fd9f95bf8ba39dbbf378d",
-        "51e5671218318ed14fcbc0593254a104596c86b64a57397634ffc6a7bfd9796f",
+    tables = _yy_floors()
+    assert [(t.file, t.sha256) for t in tables] == [
+        (
+            "x86/5.1.2600.txt",
+            "3b050a47046c6a0ee8b48222f8c4bff842739dbcf02c61f195f4a451e1691d6f",
+        ),
+        (
+            "x64/5.2.3790.txt",
+            "72c1f42e6fcaa13a6d847390229e38bd1625a94a597fd9f95bf8ba39dbbf378d",
+        ),
+        (
+            "x64/6.0.6000.txt",
+            "51e5671218318ed14fcbc0593254a104596c86b64a57397634ffc6a7bfd9796f",
+        ),
     ]
-    for table in dev.IMPORT_FLOORS.values():
+    for table in tables:
         url = dev.export_table_url(table)
         assert url == (
             "https://raw.githubusercontent.com/Chuyu-Team/YY-Thunks/"
             f"{dev.YY_THUNKS_COMMIT}/src/YY.Depends.Analyzer/Config/{table.file}"
         )
+    derived = dev.IMPORT_FLOORS["mingw-i686-release"][0]
+    assert derived.release == "2000sp4"
+    assert derived.checked is dev.CHECKED_2000_EXPORTS
+
+
+def _yy_floors() -> list[Any]:
+    """Every dumped table any preset is judged by."""
+    return [
+        floor
+        for floors in dev.IMPORT_FLOORS.values()
+        for floor in floors
+        if isinstance(floor, dev.ExportTable)
+    ]
 
 
 def test_export_table_path_honours_cache_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path))
-    table = dev.IMPORT_FLOORS["mingw-i686-release"]
+    table = dev.EXPORTS_XP_SP3_X86
     assert dev.export_table_path(table) == (
         tmp_path / "export-tables" / "x86-5.1.2600.txt"
     )
@@ -6212,9 +6238,423 @@ def test_cmd_export_tables_fetches_every_floor(
         return Path("/cache") / str(table.file)
 
     monkeypatch.setattr(dev, "ensure_export_table", fake)
+    monkeypatch.setattr(dev, "ensure_def_file", fake)
     dev.cmd_export_tables()
-    assert fetched == [t.file for t in dev.IMPORT_FLOORS.values()]
-    assert capsys.readouterr().out.count("YY-Thunks") == 3
+    assert fetched == [
+        *(t.file for t in _yy_floors()),
+        "lib32/kernel32.def",
+        "lib32/advapi32.def",
+        "lib-common/msvcrt.def.in",
+    ]
+    out = capsys.readouterr().out
+    assert out.count("YY-Thunks") == 3
+    assert out.count("mingw-w64 d3ebccee") == 3
+
+
+# --- mingw-w64 import definitions ------------------------------------------------
+
+
+def test_def_file_pins() -> None:
+    assert dev.MINGW_W64_COMMIT == "d3ebccee8801867aaeb0fe8c0e813945392718e1"
+    assert {d.dll: (d.file, d.sha256) for d in dev.DEF_FILES} == {
+        "kernel32.dll": (
+            "lib32/kernel32.def",
+            "9274474f72c98c7db4df4cd626da664a563d8938e7c4aeb95f1be05a5147dd07",
+        ),
+        "advapi32.dll": (
+            "lib32/advapi32.def",
+            "cf27ab189dce83daa66d3917401aff11b41945addbbee49487c3521e2134a44f",
+        ),
+        "msvcrt.dll": (
+            "lib-common/msvcrt.def.in",
+            "9c6391f2d44300354e8de4b5d6f6c0b182c1ef5e3fee198a51b3881e476ed649",
+        ),
+    }
+    for def_file in dev.DEF_FILES:
+        assert dev.def_file_url(def_file) == (
+            "https://raw.githubusercontent.com/mingw-w64/mingw-w64/"
+            f"{dev.MINGW_W64_COMMIT}/mingw-w64-crt/{def_file.file}"
+        )
+
+
+def _local_def_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, data: bytes, sha256: str
+) -> Any:
+    """A DefFile whose URL is a local file holding `data`, pinned to `sha256`."""
+    monkeypatch.setenv("TAZ_CACHE_DIR", str(tmp_path / "cache"))
+    source = tmp_path / "src.def"
+    source.write_bytes(data)
+    monkeypatch.setattr(dev, "def_file_url", lambda _d: source.resolve().as_uri())
+    return dev.DefFile("t.dll", "lib32/t.def", sha256)
+
+
+def test_ensure_def_file_fetches_over_a_corrupt_cache_then_reuses_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = b"EXPORTS\n"
+    def_file = _local_def_file(
+        tmp_path, monkeypatch, data, hashlib.sha256(data).hexdigest()
+    )
+    cached = dev.def_file_path(def_file)
+    assert cached == tmp_path / "cache" / "export-tables" / "mingw-w64-lib32-t.def"
+    cached.parent.mkdir(parents=True)
+    cached.write_text("corrupt")
+    assert dev.ensure_def_file(def_file) == cached
+    assert cached.read_bytes() == data
+    monkeypatch.setattr(dev.urllib.request, "urlopen", _no_network)
+    assert dev.ensure_def_file(def_file) == cached
+
+
+def test_ensure_def_file_refuses_a_corrupt_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def_file = _local_def_file(tmp_path, monkeypatch, b"tampered", "0" * 64)
+    with pytest.raises(SystemExit, match=r"lib32/t\.def checksum mismatch"):
+        dev.ensure_def_file(def_file)
+    assert list(dev.def_file_path(def_file).parent.iterdir()) == []
+
+
+def test_ensure_def_file_retries_once_then_names_the_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def_file = _local_def_file(tmp_path, monkeypatch, b"", "0" * 64)
+    (tmp_path / "src.def").unlink()
+    sleeps: list[float] = []
+    monkeypatch.setattr(dev.time, "sleep", sleeps.append)
+    with pytest.raises(SystemExit, match=r"^error: cannot download file:.*src\.def"):
+        dev.ensure_def_file(def_file)
+    assert sleeps == [5]
+
+
+def test_parse_def_maps_each_header_to_its_exported_names() -> None:
+    text = """\
+LIBRARY "KERNEL32.dll"
+EXPORTS
+
+; a plain comment
+; This is list of symbols available in all Windows versions
+; continued on a second line
+Beep@8
+FlsAlloc ; removed in some Windows
+InterlockedExchange@8 DATA ; FIXME
+@InterlockedPushListSList@16 ; really fastcall
+; Insert16hInWin32s@4
+Hidden@8 @1000 NONAME
+;; This is end of the list ;;
+; This is list of symbols added in Windows 2000
+GetLongPathNameW@12
+"""
+    assert dev.parse_def(text, "kernel32.def") == {
+        "; This is list of symbols available in all Windows versions": [
+            "Beep",
+            "FlsAlloc",
+            "InterlockedExchange",
+            "InterlockedPushListSList",
+        ],
+        "; This is list of symbols added in Windows 2000": ["GetLongPathNameW"],
+    }
+
+
+def test_parse_def_takes_the_i386_view_of_msvcrt() -> None:
+    text = """\
+LIBRARY "msvcrt.dll"
+EXPORTS
+#include "func.def.in"
+#ifdef __i386__
+; List of I386 C++ mangled symbols which matches the first version
+??0bad_cast@@QAE@ABV0@@Z ; has WINAPI (@4)
+??_7bad_cast@@6B@ DATA
+#endif
+#ifdef __x86_64__
+; These symbols were added in a section of another architecture
+??0bad_cast@@QEAA@AEBV0@@Z
+#endif
+#if defined(__arm__) || defined(__aarch64__)
+__arm_only
+#endif
+#ifndef __i386__
+__not_i386
+#endif
+#define WITH_ATOLL_ALIAS
+; These symbols were added in Windows XP
+; There are no new symbols in any Windows 10 system version
+_crt_atexit == atexit
+__msvcrt_exit DATA == exit
+F_I386(_freefls@4 == __freefls@4)
+_ctime32 F_I386(== ctime)
+F_NON_X64(__p__daylight F_NON_I386(== __daylight))
+F_X86_ANY(_x86)
+F_NON_ARM64(_non_arm64)
+F_NON_I386(_b1); a comment right after the entry
+F_X64(_b2)
+F_ARM32(_b3)
+F_ARM_ANY(_b4)
+F_ARM_NATIVE(_b5)
+atan2 F_X86_NATIVE(DATA)
+_fpreset F_LD80(DATA)
+#include "crt-aliases.def.in"
+"""
+    assert dev.parse_def(text, "msvcrt.def.in") == {
+        "; List of I386 C++ mangled symbols which matches the first version": [
+            "??0bad_cast@@QAE@ABV0@@Z",
+            "??_7bad_cast@@6B@",
+        ],
+        "; These symbols were added in Windows XP": [
+            "atexit",
+            "exit",
+            "__freefls",
+            "ctime",
+            "__p__daylight",
+            "_x86",
+            "_non_arm64",
+            "atan2",
+            "_fpreset",
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "F_NEW_ARCH(foo)",
+        "F_I386(foo",
+        "foo bar",
+        "foo = bar",
+        "#else",
+        "#if __SIZEOF_LONG__ == 4",
+        "#endif",
+        # Only the architecture blocks may be tested.
+        "#ifdef WITH_ATOLL_ALIAS",
+        "#ifndef FIXED_SIZE_SYMBOLS",
+        "#if defined(__i386__) || defined(WITH_TZ_ALIASES)",
+    ],
+)
+def test_parse_def_refuses_what_it_cannot_read(line: str) -> None:
+    with pytest.raises(SystemExit, match=r"^error: t\.def line 2: cannot parse"):
+        dev.parse_def(f"EXPORTS\n{line}\n", "t.def")
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        # A reworded header: one word more than the pattern knows.
+        "; This is the list of symbols added in Windows XP",
+        ";; This is end of the list ;;",
+    ],
+)
+def test_parse_def_refuses_names_after_a_comment_that_is_not_a_header(
+    comment: str,
+) -> None:
+    text = (
+        "; This is list of symbols available in all Windows versions\n"
+        f"Beep@8\n\n{comment}\nGetNativeSystemInfo@4\n"
+    )
+    with pytest.raises(
+        SystemExit,
+        match=r"^error: t\.def line 5: 'GetNativeSystemInfo@4' follows a comment",
+    ):
+        dev.parse_def(text, "t.def")
+
+
+def test_parse_def_keeps_a_section_across_comments_inside_it() -> None:
+    header = "; These symbols were added in Windows ME and Windows 2000"
+    text = f"""\
+{header}
+#ifdef __i386__
+; void *__cdecl operator new[](unsigned int)
+??_U@YAPAXI@Z
+#endif
+; Removed@4 ; removed in Windows XP
+Kept@4
+"""
+    assert dev.parse_def(text, "t.def") == {header: ["??_U@YAPAXI@Z", "Kept"]}
+
+
+def test_parse_def_refuses_an_unterminated_block() -> None:
+    with pytest.raises(SystemExit, match=r"^error: t\.def: unterminated #if"):
+        dev.parse_def("#ifdef __i386__\nfoo\n", "t.def")
+
+
+def _cached_defs() -> dict[Any, dict[str, list[str]]]:
+    """The pinned definition files, parsed; skips unless all are cached."""
+    parsed = {}
+    for def_file in dev.DEF_FILES:
+        path = _REAL_EXPORT_TABLES / dev.def_file_path(def_file).name
+        if (
+            not path.is_file()
+            or hashlib.sha256(path.read_bytes()).hexdigest() != def_file.sha256
+        ):
+            pytest.skip(f"{def_file.file} is not cached; run `just export-tables`")
+        parsed[def_file] = dev.parse_def(path.read_text(), def_file.file)
+    return parsed
+
+
+def test_parse_def_reads_the_pinned_files() -> None:
+    parsed = {d.dll: sections for d, sections in _cached_defs().items()}
+    assert {dll: len(sections) for dll, sections in parsed.items()} == {
+        "kernel32.dll": 68,
+        "advapi32.dll": 39,
+        "msvcrt.dll": 14,
+    }
+    names = {
+        dll: {n for section in sections.values() for n in section}
+        for dll, sections in parsed.items()
+    }
+    assert {"GetSystemInfo", "CreateToolhelp32Snapshot"} <= names["kernel32.dll"]
+    assert {"atexit", "exit", "__freefls"} <= names["msvcrt.dll"]
+    assert not {"_crt_atexit", "__msvcrt_exit"} & names["msvcrt.dll"]
+    for dll, found in names.items():
+        assert not [n for n in found if not re.fullmatch(r"[A-Za-z_?$][\w?$@]*", n)], (
+            dll
+        )
+
+
+# --- the derived NT floor tables -----------------------------------------------
+
+_SIX_DLLS = (
+    "ole32.dll",
+    "psapi.dll",
+    "secur32.dll",
+    "user32.dll",
+    "userenv.dll",
+    "ws2_32.dll",
+)
+
+
+def test_every_header_of_the_pinned_files_is_classified() -> None:
+    for def_file, sections in _cached_defs().items():
+        releases = dev.DEF_HEADER_RELEASES[def_file.file]
+        assert set(releases) == set(sections), def_file.file
+        assert set(releases.values()) <= set(dev.NT_RELEASES)
+
+
+def test_derive_export_table_refuses_an_unknown_header() -> None:
+    def_file = dev.DEF_FILES[0]
+    header = "; This is list of symbols added in Windows 12"
+    sections = dev.parse_def(f"{header}\nNewThing@0\n", def_file.file)
+    with pytest.raises(SystemExit, match=r"kernel32\.def: unclassified.*Windows 12"):
+        dev.derive_export_table({def_file: sections}, "2000sp4", {})
+
+
+def test_derive_export_table_refuses_a_classified_header_it_does_not_find(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def_file = dev.DefFile("t.dll", "lib32/t.def", "0" * 64)
+    old, new = "; This is list of old", "; This is list of new"
+    monkeypatch.setitem(
+        dev.DEF_HEADER_RELEASES, def_file.file, {old: "2000", new: "xp"}
+    )
+    parsed = {def_file: dev.parse_def(f"{old}\nOld@0\n", def_file.file)}
+    with pytest.raises(
+        SystemExit, match=r"t\.def: classified version header not found: .*new"
+    ):
+        dev.derive_export_table(parsed, "2000sp4", {})
+
+
+def test_derive_export_table_takes_the_earliest_header_of_a_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def_file = dev.DefFile("t.dll", "lib32/t.def", "0" * 64)
+    old, new = "; This is list of old", "; This is list of new"
+    monkeypatch.setitem(
+        dev.DEF_HEADER_RELEASES, def_file.file, {old: "2000", new: "xp"}
+    )
+    text = f"{new}\nBoth@0\nLate@0\n{old}\nBoth@0\n"
+    parsed = {def_file: dev.parse_def(text, def_file.file)}
+    table = dev.derive_export_table(parsed, "2000sp4", {})
+    assert dev.table_has_name(table, "t.dll", "Both")
+    assert not dev.table_has_name(table, "t.dll", "Late")
+    assert dev.table_has_name(
+        dev.derive_export_table(parsed, "xp", {}), "t.dll", "Late"
+    )
+
+
+def test_derived_2000_table_spot_checks() -> None:
+    table = dev.derive_export_table(_cached_defs(), "2000sp4", {})
+    assert set(table) == {"kernel32.dll", "advapi32.dll", "msvcrt.dll"}
+    for dll, name in [
+        ("kernel32.dll", "CreateToolhelp32Snapshot"),
+        ("kernel32.dll", "GetSystemInfo"),
+        ("kernel32.dll", "GetLongPathNameW"),
+        ("advapi32.dll", "CreateProcessAsUserW"),
+        ("advapi32.dll", "ConvertStringSidToSidW"),
+        ("advapi32.dll", "CreateProcessWithLogonW"),
+        ("msvcrt.dll", "exit"),
+    ]:
+        assert dev.table_has_name(table, dll, name), name
+    for dll, name in [
+        # One name from each XP-era header of each file: classified too early,
+        # any of them would let an XP-only import pass the 2000 floor.
+        ("kernel32.dll", "GetNativeSystemInfo"),
+        ("kernel32.dll", "AttachConsole"),
+        ("kernel32.dll", "GetGeoInfoW"),
+        ("kernel32.dll", "GetProcessId"),
+        ("kernel32.dll", "GetDllDirectoryW"),
+        ("kernel32.dll", "EncodePointer"),
+        ("kernel32.dll", "GetLogicalProcessorInformation"),
+        ("kernel32.dll", "GetProcessDEPPolicy"),
+        ("advapi32.dll", "SystemFunction036"),
+        ("advapi32.dll", "RegDisablePredefinedCacheEx"),
+        ("msvcrt.dll", "_snwprintf_s"),
+        ("msvcrt.dll", "_Wcsftime"),
+        ("msvcrt.dll", "_aligned_malloc_dbg"),
+        # Listed only under the header for XP's own msvcrt.dll.
+        ("msvcrt.dll", "_wtof"),
+        ("msvcrt.dll", "_resetstkoflw"),
+    ]:
+        assert not dev.table_has_name(table, dll, name), name
+
+
+def test_checked_lists_cover_the_recorded_imports_of_the_unannotated_dlls() -> None:
+    assert tuple(sorted(dev.CHECKED_2000_EXPORTS)) == _SIX_DLLS
+    recorded = {
+        (i.dll, i.name)
+        for i in _recorded_imports("taz-windows-x86")
+        if i.dll in _SIX_DLLS
+    }
+    checked = {
+        (dll, name) for dll, names in dev.CHECKED_2000_EXPORTS.items() for name in names
+    }
+    assert checked == recorded
+    assert all(
+        evidence
+        for names in dev.CHECKED_2000_EXPORTS.values()
+        for evidence in names.values()
+    )
+
+
+@pytest.mark.parametrize(
+    ("dll", "name"),
+    [
+        ("ws2_32.dll", "WSAPoll"),
+        ("psapi.dll", "GetProcessImageFileNameW"),
+    ],
+)
+def test_derived_table_fails_a_name_not_on_its_checked_list(
+    dll: str, name: str
+) -> None:
+    table = dev.derive_export_table({}, "2000sp4", dev.CHECKED_2000_EXPORTS)
+    listed = dev.PEImport("ws2_32.dll", "WSAStartup", None)
+    planted = dev.PEImport(dll, name, None)
+    assert dev.judge_imports([listed, planted], table, "2000") == [
+        f"{dll}!{name} is not exported by 2000"
+    ]
+
+
+def test_xp_sp3_view_of_the_classification_agrees_with_the_real_dump() -> None:
+    """Every name mingw-w64 lists that the derived XP SP3 view lacks must be
+    absent from a real XP SP3 export dump: a contradiction means a header is
+    classified too late."""
+    parsed = _cached_defs()
+    dump = _cached_table(dev.EXPORTS_XP_SP3_X86)
+    view = dev.derive_export_table(parsed, "xpsp3", {})
+    for def_file, sections in parsed.items():
+        dll = def_file.dll
+        listed = {name for names in sections.values() for name in names}
+        lacked = listed - set(view[dll].values())
+        real = {name for name in dump[dll].values() if name is not None}
+        assert sorted(lacked & real) == [], dll
+        print(f"undocumented: {dll} {len(real - listed)} names")
 
 
 def test_parse_export_table_reads_names_and_bare_ordinals() -> None:
@@ -6557,8 +6997,25 @@ def _recorded_imports(artifact: str) -> list[Any]:
 _REAL_EXPORT_TABLES = dev.cache_root() / "export-tables"
 
 
-def _cached_floor(preset: str) -> Any:
-    table = dev.IMPORT_FLOORS[preset]
+def _cached_floor(floor: Any) -> Any:
+    """The floor's table from the real cache; skips unless it is all there."""
+    if isinstance(floor, dev.ExportTable):
+        return _cached_table(floor)
+    return dev.derive_export_table(_cached_defs(), floor.release, floor.checked)
+
+
+def _judge_floor(imports: list[Any], floor: Any) -> list[str]:
+    return list(
+        dev.judge_imports(
+            imports,
+            _cached_floor(floor),
+            floor.label,
+            has_ordinals=isinstance(floor, dev.ExportTable),
+        )
+    )
+
+
+def _cached_table(table: Any) -> Any:
     path = _REAL_EXPORT_TABLES / table.file.replace("/", "-")
     if (
         not path.is_file()
@@ -6568,38 +7025,102 @@ def _cached_floor(preset: str) -> Any:
     return dev.parse_export_table(path.read_text())
 
 
-@pytest.mark.parametrize("artifact", sorted(_IMPORT_SETS))
-def test_recorded_release_imports_pass_their_floor(artifact: str) -> None:
-    preset = _IMPORT_SETS[artifact]
-    tables = _cached_floor(preset)
-    errors = dev.judge_imports(
-        _recorded_imports(artifact), tables, dev.IMPORT_FLOORS[preset].label
-    )
-    assert errors == []
+@pytest.mark.parametrize(
+    ("artifact", "floor"),
+    [
+        pytest.param(artifact, floor, id=f"{artifact}-{floor.label}")
+        for artifact, preset in sorted(_IMPORT_SETS.items())
+        for floor in dev.IMPORT_FLOORS[preset]
+    ],
+)
+def test_recorded_release_imports_pass_their_floor(artifact: str, floor: Any) -> None:
+    assert _judge_floor(_recorded_imports(artifact), floor) == []
 
 
 @pytest.mark.parametrize("artifact", ["taz-windows-x86", "taz-windows-x64-legacy"])
 def test_recorded_legacy_imports_fail_on_a_planted_vista_function(
     artifact: str,
 ) -> None:
-    preset = _IMPORT_SETS[artifact]
-    tables = _cached_floor(preset)
-    label = dev.IMPORT_FLOORS[preset].label
     planted = [
         *_recorded_imports(artifact),
         dev.PEImport("kernel32.dll", "InitializeConditionVariable", None),
     ]
-    assert dev.judge_imports(planted, tables, label) == [
-        f"kernel32.dll!InitializeConditionVariable is not exported by {label}"
+    for floor in dev.IMPORT_FLOORS[_IMPORT_SETS[artifact]]:
+        assert _judge_floor(planted, floor) == [
+            f"kernel32.dll!InitializeConditionVariable is not exported by {floor.label}"
+        ]
+
+
+def _imports_before_2000_fallbacks() -> list[Any]:
+    """`llvm-readobj --coff-imports` of the i686 tazd.exe as it was before the
+    run-time lookups that let it load on Windows 2000."""
+    path = (
+        Path(__file__).resolve().parent
+        / "data"
+        / "imports"
+        / "taz-windows-x86-before-2000-fallbacks.txt"
+    )
+    return list(dev.pe_imports_readobj(path.read_text()))
+
+
+def test_2000_floor_fails_the_imports_before_the_fallbacks() -> None:
+    derived, xp = dev.IMPORT_FLOORS["mingw-i686-release"]
+    imports = _imports_before_2000_fallbacks()
+    label = derived.label
+    assert _judge_floor(imports, derived) == [
+        f"dbghelp.dll!{name}: no export table for dbghelp.dll in {label}"
+        for name in ("MiniDumpWriteDump", "SymGetOptions", "SymSetOptions")
+    ] + [
+        "iphlpapi.dll!GetAdaptersAddresses: no export table for iphlpapi.dll "
+        f"in {label}",
+        f"kernel32.dll!GetNativeSystemInfo is not exported by {label}",
+        f"kernel32.dll!GetProcessId is not exported by {label}",
+    ]
+    assert _judge_floor(imports, xp) == []
+
+
+def test_judge_imports_refuses_an_ordinal_against_a_table_without_ordinals() -> None:
+    imports = [dev.PEImport("kernel32.dll", None, 1)]
+    table = {"kernel32.dll": {1: "CloseHandle"}}
+    assert dev.judge_imports(imports, table, "derived", has_ordinals=False) == [
+        "kernel32.dll!#1: ordinal imports cannot be judged against derived"
     ]
 
 
 @pytest.mark.parametrize("name", ["_snwprintf_s", "_Wcsftime"])
 def test_xp_table_lacks_msvcrt_functions_added_later(name: str) -> None:
-    tables = _cached_floor("mingw-i686-release")
+    tables = _cached_floor(dev.EXPORTS_XP_SP3_X86)
     imports = [dev.PEImport("msvcrt.dll", name, None)]
     (error,) = dev.judge_imports(imports, tables, "XP")
     assert error == f"msvcrt.dll!{name} is not exported by XP"
+
+
+# --- keyed events ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("encoding", ["ascii", "utf-16-le"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "NtCreateKeyedEvent",
+        "NtOpenKeyedEvent",
+        "NtReleaseKeyedEvent",
+        "NtWaitForKeyedEvent",
+        "ZwCreateKeyedEvent",
+        "ZwOpenKeyedEvent",
+        "ZwReleaseKeyedEvent",
+        "ZwWaitForKeyedEvent",
+    ],
+)
+def test_keyed_event_names_finds_each_name_in_both_encodings(
+    name: str, encoding: str
+) -> None:
+    data = b"MZ\0" + name.encode(encoding) + b"\0\0"
+    assert dev.keyed_event_names(data) == [name]
+
+
+def test_keyed_event_names_finds_nothing_in_a_clean_binary() -> None:
+    assert dev.keyed_event_names(b"MZ\0CreateEventW\0NtClose\0") == []
 
 
 def _patch_verify_imports(
@@ -6611,7 +7132,9 @@ def _patch_verify_imports(
     table.write_text(_FLOOR_TABLE)
     monkeypatch.setattr(dev, "daemon_binary", lambda _preset: binary)
     monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: tmp_path / "tc")
-    monkeypatch.setattr(dev, "ensure_export_table", lambda *_a, **_k: table)
+    monkeypatch.setattr(
+        dev, "load_floor", lambda _f: dev.parse_export_table(table.read_text())
+    )
     monkeypatch.setattr(dev.subprocess, "run", _fake_tool_run(readobj_text))
 
 
@@ -6619,12 +7142,13 @@ def test_cmd_verify_imports_passes_and_reports_counts_and_ordinals(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _patch_verify_imports(tmp_path, monkeypatch, _READOBJ_IMPORTS)
-    dev.cmd_verify_imports("mingw-i686-release")
+    dev.cmd_verify_imports("mingw-x86_64-release")
     out = capsys.readouterr().out
     assert "7 imports from 3 DLLs (3 by ordinal, 2 delay-load)" in out
     assert "kernel32.dll 1, shell32.dll 2, ws2_32.dll 4" in out
     assert "ws2_32.dll!#23 (WSAStartup)" in out
-    assert f"import floor: {dev.EXPORTS_XP_SP3_X86.label}: pass" in out
+    assert f"import floor: {dev.EXPORTS_2003_X64.label}: pass" in out
+    assert "keyed-event names: none: pass" in out
 
 
 def test_cmd_verify_imports_names_dll_function_and_table(
@@ -6632,14 +7156,40 @@ def test_cmd_verify_imports_names_dll_function_and_table(
 ) -> None:
     text = _READOBJ_IMPORTS.replace("CloseHandle", "InitializeConditionVariable")
     _patch_verify_imports(tmp_path, monkeypatch, text)
-    with pytest.raises(
-        SystemExit,
-        match=(
-            r"kernel32\.dll!InitializeConditionVariable is not exported by "
-            r"Windows XP SP3 x86 \(YY-Thunks 5\.1\.2600\)"
-        ),
-    ):
+    with pytest.raises(SystemExit) as excinfo:
         dev.cmd_verify_imports("mingw-i686-release")
+    message = str(excinfo.value)
+    # Both floors are judged before the run fails.
+    for floor in dev.IMPORT_FLOORS["mingw-i686-release"]:
+        assert (
+            f"kernel32.dll!InitializeConditionVariable is not exported by {floor.label}"
+        ) in message
+
+
+_PLAIN_IMPORTS = """\
+Import {
+  Name: KERNEL32.dll
+  Symbol: CloseHandle (0)
+}
+"""
+
+
+@pytest.mark.parametrize("preset", ["mingw-i686-release", "mingw-x86_64-release"])
+def test_cmd_verify_imports_reports_every_floor_and_the_keyed_event_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    preset: str,
+) -> None:
+    _patch_verify_imports(tmp_path, monkeypatch, _PLAIN_IMPORTS)
+    dev.cmd_verify_imports(preset)
+    out = capsys.readouterr().out
+    for floor in dev.IMPORT_FLOORS[preset]:
+        assert f"import floor: {floor.label}: pass" in out
+    assert "keyed-event names: none: pass" in out
+    dev.daemon_binary(preset).write_bytes(b"MZ\0NtWaitForKeyedEvent\0")
+    with pytest.raises(SystemExit, match=r"tazd\.exe names NtWaitForKeyedEvent"):
+        dev.cmd_verify_imports(preset)
 
 
 def test_cmd_verify_imports_fails_when_nothing_was_read(
@@ -6760,16 +7310,14 @@ def test_native_imports_are_a_subset_of_the_legacy_deny_list() -> None:
 
 
 def test_windows_release_floor_is_vista_x64() -> None:
-    assert dev.IMPORT_FLOORS["windows-release"].file == "x64/6.0.6000.txt"
+    assert dev.IMPORT_FLOORS["windows-release"] == (dev.EXPORTS_VISTA_X64,)
 
 
 def test_cmd_verify_imports_windows_release_checks_stamp_and_native_imports(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    _cached_floor("windows-release")
-    cached = _REAL_EXPORT_TABLES / dev.IMPORT_FLOORS["windows-release"].file.replace(
-        "/", "-"
-    )
+    _cached_floor(dev.EXPORTS_VISTA_X64)
+    cached = _REAL_EXPORT_TABLES / dev.EXPORTS_VISTA_X64.file.replace("/", "-")
     monkeypatch.setattr(dev, "IS_WINDOWS", True)
     monkeypatch.setattr(dev, "ensure_export_table", lambda *_a, **_k: cached)
     monkeypatch.setattr(dev, "daemon_binary", lambda _p: Path("tazd.exe"))
@@ -6812,7 +7360,7 @@ def test_verify_imports_judges_a_real_cross_built_exe(
     planted: bool,
 ) -> None:
     preset = "mingw-x86_64-release"
-    table = dev.IMPORT_FLOORS[preset]
+    table = dev.EXPORTS_2003_X64
     cached = _REAL_EXPORT_TABLES / table.file.replace("/", "-")
     if not cached.is_file():
         pytest.skip(f"{table.file} is not cached; run `just export-tables`")
@@ -6844,3 +7392,44 @@ def test_verify_imports_judges_a_real_cross_built_exe(
     else:
         dev.cmd_verify_imports(preset)
         assert "pass" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(
+    not (_REAL_TOOLCHAIN / "bin" / "llvm-readobj").is_file() or sys.platform != "linux",
+    reason="the pinned llvm-mingw toolchain is not installed",
+)
+@pytest.mark.parametrize("planted", [True, False])
+def test_verify_imports_scans_a_real_cross_built_exe_for_keyed_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    planted: bool,
+) -> None:
+    preset = "mingw-i686-release"
+    tables = {f.label: _cached_floor(f) for f in dev.IMPORT_FLOORS[preset]}
+    name = "NtWaitForKeyedEvent" if planted else "NtWaitForSingleObject"
+    source = tmp_path / "keyed.c"
+    source.write_text(
+        f'#include <stdio.h>\nint main(void) {{ puts("{name}"); return 0; }}\n'
+    )
+    exe = tmp_path / "keyed.exe"
+    subprocess.run(
+        [
+            str(_REAL_TOOLCHAIN / "bin" / "i686-w64-mingw32-clang"),
+            str(source),
+            "-o",
+            str(exe),
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(dev, "daemon_binary", lambda _preset: exe)
+    monkeypatch.setattr(dev, "ensure_mingw_toolchain", lambda **_: _REAL_TOOLCHAIN)
+    # The toolchain's own start-up code is not what is judged here.
+    monkeypatch.setattr(dev, "judge_imports", lambda *_a, **_k: [])
+    monkeypatch.setattr(dev, "load_floor", lambda f: tables[f.label])
+    if planted:
+        with pytest.raises(SystemExit, match=r"keyed\.exe names NtWaitForKeyedEvent"):
+            dev.cmd_verify_imports(preset)
+    else:
+        dev.cmd_verify_imports(preset)
+        assert "keyed-event names: none: pass" in capsys.readouterr().out

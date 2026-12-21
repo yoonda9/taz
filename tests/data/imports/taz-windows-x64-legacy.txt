@@ -20,10 +20,6 @@ advapi32.dll!RegOpenKeyExW
 advapi32.dll!RegQueryValueExW
 advapi32.dll!SetEntriesInAclA
 advapi32.dll!SetSecurityInfo
-dbghelp.dll!MiniDumpWriteDump
-dbghelp.dll!SymGetOptions
-dbghelp.dll!SymSetOptions
-iphlpapi.dll!GetAdaptersAddresses
 kernel32.dll!AssignProcessToJobObject
 kernel32.dll!CancelIo
 kernel32.dll!CloseHandle
@@ -85,14 +81,12 @@ kernel32.dll!GetModuleFileNameW
 kernel32.dll!GetModuleHandleA
 kernel32.dll!GetModuleHandleW
 kernel32.dll!GetNamedPipeHandleStateA
-kernel32.dll!GetNativeSystemInfo
 kernel32.dll!GetNumberOfConsoleInputEvents
 kernel32.dll!GetOverlappedResult
 kernel32.dll!GetPriorityClass
 kernel32.dll!GetProcAddress
 kernel32.dll!GetProcessAffinityMask
 kernel32.dll!GetProcessHeap
-kernel32.dll!GetProcessId
 kernel32.dll!GetProcessIoCounters
 kernel32.dll!GetProcessTimes
 kernel32.dll!GetQueuedCompletionStatus

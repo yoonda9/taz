@@ -60,10 +60,11 @@ Subcommands:
     doctor               report tools mise cannot provide / missing pinned tools
     clean                remove daemon build directories
     verify-imports PRESET judge every import of a release artifact against the
-                          export table of its floor OS (mingw presets; and
+                          export table of each of its floor OSes (mingw
+                          presets, also scanned for keyed-event names; and
                           windows-release on Windows)
-    export-tables        fetch and verify those floors' export tables into
-                         the cache
+    export-tables        fetch and verify those floors' export tables, and
+                         mingw-w64's import definitions, into the cache
     verify-static PRESET check a preset's already-built daemon binary is
                          fully static (ELF/dumpbin checks, NSS source guard,
                          and on Linux a FROM-scratch docker smoke run)
@@ -108,7 +109,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from functools import partial
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import NamedTuple, TextIO
+from typing import NamedTuple, NoReturn, TextIO
 
 import psutil
 import yaml
@@ -550,13 +551,6 @@ EXPORTS_VISTA_X64 = ExportTable(
     "Windows Vista x64 (YY-Thunks 6.0.6000)",
 )
 
-# The floor each release preset's artifact must load on.
-IMPORT_FLOORS: dict[str, ExportTable] = {
-    "mingw-i686-release": EXPORTS_XP_SP3_X86,
-    "mingw-x86_64-release": EXPORTS_2003_X64,
-    "windows-release": EXPORTS_VISTA_X64,
-}
-
 # DLL name (lowercase) -> ordinal -> exported name (None: exported by ordinal only).
 ExportMap = dict[str, dict[int, str | None]]
 
@@ -573,10 +567,22 @@ def export_table_path(table: ExportTable) -> Path:
 
 
 def ensure_export_table(table: ExportTable, *, quiet: bool = False) -> Path:
-    """Return the cached table file, fetching it first when it is absent or
-    its sha256 differs from the pin. A bad download is refused, never kept."""
-    path = export_table_path(table)
-    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == table.sha256:
+    """The cached table file, fetched and checked against its pin as needed."""
+    return _ensure_pinned(
+        export_table_url(table),
+        table.sha256,
+        export_table_path(table),
+        f"export table {table.file}",
+        quiet=quiet,
+    )
+
+
+def _ensure_pinned(
+    url: str, sha256: str, path: Path, what: str, *, quiet: bool
+) -> Path:
+    """Return the cached file, fetching it first when it is absent or its
+    sha256 differs from the pin. A bad download is refused, never kept."""
+    if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == sha256:
         return path
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, part_name = tempfile.mkstemp(
@@ -584,7 +590,6 @@ def ensure_export_table(table: ExportTable, *, quiet: bool = False) -> Path:
     )
     part = Path(part_name)
     os.close(fd)
-    url = export_table_url(table)
     try:
         if not quiet:
             print(f"downloading {url}")
@@ -598,10 +603,10 @@ def ensure_export_table(table: ExportTable, *, quiet: bool = False) -> Path:
                 actual = _fetch_to(url, part)
             except (OSError, http.client.HTTPException) as again:
                 sys.exit(f"error: cannot download {url}: {again}")
-        if actual != table.sha256:
+        if actual != sha256:
             sys.exit(
-                f"error: export table {table.file} checksum mismatch: "
-                f"expected {table.sha256}, got {actual}. Nothing installed."
+                f"error: {what} checksum mismatch: "
+                f"expected {sha256}, got {actual}. Nothing installed."
             )
         part.replace(path)
     finally:
@@ -623,10 +628,765 @@ def _fetch_to(url: str, dest: Path) -> str:
     return digest.hexdigest()
 
 
+# Version-annotated import definitions of mingw-w64: each section's comment
+# header says which Windows releases export the names under it, so they document
+# the floors no export dump exists for. Source: mingw-w64/mingw-w64,
+# mingw-w64-crt/. Its COPYING puts the software under the Zope Public License
+# 2.1 "with exception of certain parts that are prominently marked" otherwise;
+# these files carry no marking. Pinned by commit and by each file's sha256,
+# fetched on demand into the cache and never vendored. A bump edits the commit
+# and the three digests here.
+MINGW_W64_COMMIT = "d3ebccee8801867aaeb0fe8c0e813945392718e1"
+
+
+class DefFile(NamedTuple):
+    dll: str  # lowercased
+    file: str  # path under mingw-w64-crt/
+    sha256: str
+
+
+DEF_FILES: tuple[DefFile, ...] = (
+    DefFile(
+        "kernel32.dll",
+        "lib32/kernel32.def",
+        "9274474f72c98c7db4df4cd626da664a563d8938e7c4aeb95f1be05a5147dd07",
+    ),
+    DefFile(
+        "advapi32.dll",
+        "lib32/advapi32.def",
+        "cf27ab189dce83daa66d3917401aff11b41945addbbee49487c3521e2134a44f",
+    ),
+    DefFile(
+        "msvcrt.dll",
+        "lib-common/msvcrt.def.in",
+        "9c6391f2d44300354e8de4b5d6f6c0b182c1ef5e3fee198a51b3881e476ed649",
+    ),
+)
+
+
+def def_file_url(def_file: DefFile) -> str:
+    return (
+        "https://raw.githubusercontent.com/mingw-w64/mingw-w64/"
+        f"{MINGW_W64_COMMIT}/mingw-w64-crt/{def_file.file}"
+    )
+
+
+def def_file_path(def_file: DefFile) -> Path:
+    name = f"mingw-w64-{def_file.file.replace('/', '-')}"
+    return cache_root() / "export-tables" / name
+
+
+def ensure_def_file(def_file: DefFile, *, quiet: bool = False) -> Path:
+    """The cached definition file, fetched and checked against its pin as needed."""
+    return _ensure_pinned(
+        def_file_url(def_file),
+        def_file.sha256,
+        def_file_path(def_file),
+        f"definition file {def_file.file}",
+        quiet=quiet,
+    )
+
+
 def cmd_export_tables() -> None:
-    """Fetch and verify every floor's export table into the cache."""
-    for table in IMPORT_FLOORS.values():
-        print(f"{table.label}: {ensure_export_table(table, quiet=True)}")
+    """Fetch and verify every file the import floors are judged by."""
+    for floors in IMPORT_FLOORS.values():
+        for table in floors:
+            if isinstance(table, ExportTable):
+                print(f"{table.label}: {ensure_export_table(table, quiet=True)}")
+    for def_file in DEF_FILES:
+        path = ensure_def_file(def_file, quiet=True)
+        print(f"mingw-w64 {MINGW_W64_COMMIT[:8]} {def_file.file}: {path}")
+
+
+# A comment that opens a section of names with their availability.
+_DEF_HEADER_RE = re.compile(
+    r"; (This is list of |These symbols were added in "
+    r"|List of I386 C\+\+ mangled symbols)"
+)
+# mingw-w64-crt/def-include/func.def.in: F_name(x) is x on the architectures it
+# names and nothing elsewhere. True: x survives an i386 build.
+_DEF_MACROS_I386: dict[str, bool] = {
+    "F32": True,
+    "F64": False,
+    "F_I386": True,
+    "F_X64": False,
+    "F_ARM32": False,
+    "F_ARM64": False,
+    "F_X86_ANY": True,
+    "F_X86_NATIVE": True,
+    "F_ARM_ANY": False,
+    "F_ARM_NATIVE": False,
+    "F_NON_I386": False,
+    "F_NON_X64": True,
+    "F_NON_ARM32": True,
+    "F_NON_ARM64": True,
+    "F_LD64": False,
+    "F_LD80": True,
+}
+_DEF_MACRO_RE = re.compile(r"\b(F\w+)\(([^()]*)\)")
+# The only macros an #ifdef, #ifndef or #if defined() may test: the files'
+# architecture blocks. Anything else could be a macro the file defines itself.
+_DEF_ARCH_MACROS: frozenset[str] = frozenset(
+    {"__i386__", "__x86_64__", "__arm__", "__aarch64__", "__arm64ec__"}
+)
+# `name` or `name == exported`, with DATA on either side of the rename; or an
+# ordinal-only entry.
+_DEF_ENTRY_RE = re.compile(
+    r"(?P<name>[\w?$@]+)(?: DATA)?(?: == (?P<export>[\w?$@]+))?"
+    r"(?: DATA)?(?P<noname> @\d+ NONAME)?"
+)
+
+
+def parse_def(text: str, file: str) -> dict[str, list[str]]:
+    """The i386 view of a mingw-w64 `.def` or `.def.in` file: each version
+    header (its first comment line) mapped to the names the DLL exports under
+    it. Names before any header are under "". Any other comment that opens a
+    paragraph ends the section above it, and a name after it fails the parse:
+    a header worded in a way `_DEF_HEADER_RE` misses must not pass its names off
+    as the previous section's. A comment right after a directive or a name does
+    not open a paragraph (msvcrt has demangled C++ comments in those places), so
+    a new, unrecognised header there is still missed; a known header reworded
+    anywhere fails `derive_export_table`, which needs every classified header.
+    A line or directive this cannot read fails too."""
+    sections: dict[str, list[str]] = {}
+    header: str | None = ""
+    active: list[bool] = []  # one entry per open #if block
+    # The line opens a paragraph: the first line, or one after a blank line.
+    opens = True
+
+    def fail(number: int, raw: str) -> NoReturn:
+        sys.exit(f"error: {file} line {number}: cannot parse {raw!r}")
+
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        paragraph, opens = opens, not line
+        if line.startswith("#"):
+            words = line.split()
+            tested = re.findall(r"defined\((\w+)\)", line)
+            if words[0] in ("#ifdef", "#ifndef") and len(words) == 2:
+                if words[1] not in _DEF_ARCH_MACROS:
+                    fail(number, raw)
+                active.append((words[1] == "__i386__") == (words[0] == "#ifdef"))
+            elif re.fullmatch(r"#if defined\(\w+\)( \|\| defined\(\w+\))*", line):
+                if not set(tested) <= _DEF_ARCH_MACROS:
+                    fail(number, raw)
+                active.append("__i386__" in tested)
+            elif words[0] == "#endif" and active:
+                active.pop()
+            elif words[0] not in ("#define", "#include"):
+                fail(number, raw)
+            continue
+        if not all(active):
+            continue
+        if line.startswith(";"):
+            if _DEF_HEADER_RE.match(line):
+                header = line
+                sections.setdefault(header, [])
+            elif paragraph:
+                header = None
+            continue
+        line = line.split(";")[0].strip()
+        if not line or line == "EXPORTS" or line.startswith("LIBRARY "):
+            continue
+        expanded = 1
+        while expanded:
+            unknown = [
+                m for m, _ in _DEF_MACRO_RE.findall(line) if m not in _DEF_MACROS_I386
+            ]
+            if unknown:
+                fail(number, raw)
+            line, expanded = _DEF_MACRO_RE.subn(
+                lambda m: m.group(2) if _DEF_MACROS_I386[m.group(1)] else "", line
+            )
+        line = " ".join(line.split())
+        if not line:
+            continue
+        match = _DEF_ENTRY_RE.fullmatch(line)
+        if match is None:
+            fail(number, raw)
+        if match["noname"]:
+            continue
+        if header is None:
+            sys.exit(
+                f"error: {file} line {number}: {line!r} follows a comment that "
+                "is not a version header this parser knows"
+            )
+        name = match["export"] or match["name"]
+        # Stdcall "name@N" and fastcall "@name@N" are both exported as "name".
+        decorated = re.fullmatch(r"@?(.+?)@\d+", name)
+        sections.setdefault(header, []).append(decorated[1] if decorated else name)
+    if active:
+        sys.exit(f"error: {file}: unterminated #if")
+    return sections
+
+
+# NT releases, oldest first; "never" marks a section whose names no release from
+# the floors onward has (Win32s only, Win9x only, or NT 3.1 only).
+NT_RELEASES: tuple[str, ...] = (
+    "nt3.1",
+    "nt3.5",
+    "nt3.51",
+    "nt4.0",
+    "nt4.0sp2",
+    "nt4.0sp3",
+    "nt4.0sp4",
+    "2000",
+    "2000sp2",
+    "2000sp3",
+    "2000sp4",
+    "xp",
+    "xpsp1",
+    "xpsp2",
+    "xpsp3",
+    "2003",
+    "2003sp1",
+    "2003sp2",
+    "vista",
+    "vistasp1",
+    "vistasp2",
+    "7",
+    "7sp1",
+    "8",
+    "8.1",
+    "10",
+    "11",
+    "never",
+)
+
+# Every version header of the pinned definition files (its first comment line)
+# -> the first NT release that exports the section's names, decided from the
+# header's Windows NT clause. A header missing here fails the table build, so a
+# pin bump makes someone classify it. A name under several headers is on a floor
+# if any of them puts it there (the earliest wins). "2000 SP4 and XP SP2" and
+# "XP SP3 and Vista" name branches that are not one line of releases: they are
+# right for the 2000 SP4 and XP SP3 views derived here, not for XP SP1 or 2003.
+DEF_HEADER_RELEASES: dict[str, dict[str, str]] = {
+    "lib32/kernel32.def": {
+        (
+            "; This is list of symbols available in all Windows versions (Win32s since "
+            "Win32s 1.1; Win9x since Windows 95; WinNT since Windows NT 3.1)"
+        ): "nt3.1",
+        (
+            "; This is list of symbols available only in Win32s (not available in "
+            "Win9x and WinNT)"
+        ): "never",
+        (
+            "; This is list of symbols available in all Win32s and Win9x versions and "
+            "since Windows 2000"
+        ): "2000",
+        (
+            "; This is list of symbols added in Win32s 1.15, available in all Win9x "
+            "versions and since Windows NT 3.5"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.15 and available only in "
+            "Win32s (not available in Win9x and WinNT)"
+        ): "never",
+        (
+            "; This is list of symbols added in Win32s 1.20, available in all Win9x "
+            "versions and since Windows NT 3.1"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.20, available since Windows "
+            "NT 3.1, but not available in Win9x"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.20, available in all Win9x "
+            "versions and since Windows NT 3.5"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.20, available since Windows "
+            "NT 3.5, but not available in Win9x"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.25, available in all Win9x "
+            "versions and since Windows NT 3.5"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.25, available in all Win9x "
+            "versions and since Windows NT 3.51"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.25, available since Windows "
+            "NT 3.1, but not available in Win9x"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.25, available since Windows "
+            "2000, but not available in Win9x"
+        ): "2000",
+        (
+            "; This is list of symbols added in Win32s 1.25 and available only in "
+            "Win32s (not available in Win9x and WinNT)"
+        ): "never",
+        (
+            "; This is list of symbols added in Win32s 1.30, available in all Win9x "
+            "versions and since Windows NT 3.5"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.30, available in all Win9x "
+            "versions and since Windows NT 3.51"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.30, available since Windows "
+            "98 and since Windows NT 3.51"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.30, available since Windows "
+            "NT 3.51, but not available in Win9x"
+        ): "nt3.51",
+        (
+            "; This is list of symbols available only in Windows NT 3.1, not available "
+            "in Win32s and Win9x"
+        ): "never",
+        (
+            "; This is list of symbols added in Windows NT 3.51 SP3 and Windows 98, "
+            "but not available in Win32s"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Windows NT 4.0 and available also in "
+            "all Win9x versions, but not available in Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows NT 4.0 and Windows 95 OSR2, "
+            "but not available in Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows NT 4.0 and Windows 98, but not "
+            "available in Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows NT 4.0, but not available in "
+            "Win9x and Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows NT 4.0 SP2 and Windows 98, but "
+            "not available in Win32s"
+        ): "nt4.0sp2",
+        (
+            "; This is list of symbols added in Windows NT 4.0 SP3 and Windows 98, but "
+            "not available in Win32s"
+        ): "nt4.0sp3",
+        (
+            "; This is list of symbols added in Windows NT 4.0 SP4, but not available "
+            "in Win32s and Win9x"
+        ): "nt4.0sp4",
+        (
+            "; This is list of symbols available in all Win9x versions and also since "
+            "Windows 2000, but not available in Win32s"
+        ): "2000",
+        (
+            "; This is list of symbols available in all Win9x versions and also since "
+            "Windows XP, but not available in Win32s"
+        ): "xp",
+        (
+            "; This is list of symbols available in all Win9x versions and also since "
+            "Windows Vista, but not available in Win32s"
+        ): "vista",
+        (
+            "; This is list of ordinal-only symbols available in all Win9x versions, "
+            "but not available in Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols available in all Win9x versions, but not "
+            "available in Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of ordinal-only symbols added in Windows 98, but not "
+            "available in Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols added in Windows 98, but not available in "
+            "Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols added in Windows 98 and also since Windows "
+            "2000, but not available in Win32s"
+        ): "2000",
+        (
+            "; This is list of ordinal-only symbols added in Windows ME, but not "
+            "available in Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols added in Windows ME and also since Windows "
+            "2000, but not available in Win32s"
+        ): "2000",
+        (
+            "; This is list of symbols added in Windows ME and also since Windows XP, "
+            "but not available in Win32s"
+        ): "xp",
+        "; This is list of symbols added in Windows 2000": "2000",
+        "; This is list of symbols added in Windows 2000 SP3": "2000sp3",
+        "; This is list of symbols added in Windows 2000 SP4": "2000sp4",
+        "; This is list of symbols added in Windows XP": "xp",
+        "; This is list of symbols added in Windows XP SP1": "xpsp1",
+        (
+            "; This is list of symbols added in Windows XP SP2 and Windows Server 2003 "
+            "SP1 (not available in Server 2003 without SP1)"
+        ): "xpsp2",
+        "; This is list of symbols added in Windows XP SP3": "xpsp3",
+        (
+            "; This is list of symbols added in Windows XP SP3 and Windows Vista SP1 "
+            "(not available in any version of Windows Server 2003, not available in "
+            "Windows Vista without SP1)"
+        ): "xpsp3",
+        "; This is list of symbols added in Windows Server 2003": "2003",
+        (
+            "; This is list of symbols added in Windows Server 2003 SP1 and Windows XP "
+            "x64 SP1 (WoW64 version)"
+        ): "2003sp1",
+        (
+            "; This is list of symbols added in Windows Server 2003 SP2 and Windows XP "
+            "x64 SP2 (WoW64 version)"
+        ): "2003sp2",
+        "; This is list of symbols added in Windows Vista": "vista",
+        "; This is list of symbols added in Windows Vista SP1": "vistasp1",
+        "; This is list of symbols added in Windows Vista SP2": "vistasp2",
+        "; This is list of symbols added in Windows 7": "7",
+        "; This is list of symbols added in Windows 7 SP1": "7sp1",
+        "; This is list of symbols added in Windows 8": "8",
+        "; This is list of symbols added in Windows 8.1": "8.1",
+        "; This is list of symbols added in Windows 10 (Threshold / 1507)": "10",
+        (
+            "; This is list of symbols added in Windows 10 November Update (Threshold "
+            "2 / 1511)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Anniversary Update "
+            "(Redstone / 1607)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Creators Update (Redstone 2 "
+            "/ 1703)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Fall Creators Update "
+            "(Redstone 3 / 1709)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 October 2018 Update "
+            "(Redstone 5 / 1809)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 May 2020 Update (20H1 / "
+            "2004)"
+        ): "10",
+        "; This is list of symbols added in Windows 10 May 2021 Update (21H1)": "10",
+        (
+            "; This is list of symbols added in Windows 11 (Sun Valley / 21H2) (WoW64 "
+            "version)"
+        ): "11",
+        (
+            "; This is list of symbols added in Windows 11 2022 Update (Sun Valley 2 / "
+            "22H2) (WoW64 version)"
+        ): "11",
+        (
+            "; This is list of symbols added in Windows 11 2024 Update (Hudson Valley "
+            "/ 24H2) (WoW64 version)"
+        ): "11",
+        (
+            "; This is list of symbols added in Windows 11 2025 Update (Hudson Valley "
+            "2 / 25H2) (WoW64 version)"
+        ): "11",
+    },
+    "lib32/advapi32.def": {
+        (
+            "; This is list of symbols available in all Windows versions (Win32s since "
+            "Win32s 1.1;"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.20 and available in all Win9x "
+            "and WinNT versions"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.20 and available in all WinNT "
+            "versions, but not in Win9x"
+        ): "nt3.1",
+        (
+            "; This is list of symbols added in Win32s 1.20, available in all Win9x "
+            "versions and since Windows NT 3.5"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.20, available since Windows "
+            "NT 3.5, but not available in Win9x"
+        ): "nt3.5",
+        (
+            "; This is list of symbols added in Win32s 1.25, available in all Win9x "
+            "versions and since Windows NT 3.51"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.25, available since Windows "
+            "NT 3.51, but not available in Win9x"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.30, available in all Win9x "
+            "versions and since Windows NT 3.51"
+        ): "nt3.51",
+        (
+            "; This is list of symbols added in Win32s 1.30, available since Windows "
+            "NT 3.51, but not available in Win9x"
+        ): "nt3.51",
+        (
+            "; This is list of symbols available in all Win9x versions, but not "
+            "available in Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols added in Windows 95 OSR2 and also since Windows "
+            "NT 4.0, but not available in Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows 98 and also since Windows NT "
+            "4.0, but not available in Win32s"
+        ): "nt4.0",
+        (
+            "; This is list of symbols added in Windows 98 and also since Windows NT "
+            "4.0 SP4, but not available in Win32s"
+        ): "nt4.0sp4",
+        (
+            "; This is list of symbols added in Windows 98 and also since Windows "
+            "2000, but not available in Win32s"
+        ): "2000",
+        (
+            "; This is list of symbols added in Windows ME, but not available in "
+            "Win32s and WinNT"
+        ): "never",
+        (
+            "; This is list of symbols (not mentioned in previous sections) added in "
+            "Windows NT 4.0, but not available in Win32s and Win9x"
+        ): "nt4.0",
+        (
+            "; This is list of symbols (not mentioned in previous sections) added in "
+            "Windows NT 4.0 SP4, but not available in Win32s and Win9x"
+        ): "nt4.0sp4",
+        "; This is list of symbols added in Windows 2000": "2000",
+        "; This is list of symbols added in Windows 2000 SP2": "2000sp2",
+        "; This is list of symbols added in Windows 2000 SP3": "2000sp3",
+        (
+            "; This is list of symbols added in Windows 2000 SP4 and Windows XP SP2 "
+            "(not available in Windows XP and Windows XP SP1)"
+        ): "2000sp4",
+        "; This is list of symbols added in Windows XP": "xp",
+        "; This is list of symbols added in Windows XP SP1": "xpsp1",
+        (
+            "; This is list of symbols added in Windows XP SP3 and Windows Vista (not "
+            "available in any version of Windows Server 2003)"
+        ): "xpsp3",
+        "; This is list of symbols added in Windows Server 2003": "2003",
+        (
+            "; This is list of symbols added in Windows Server 2003 SP1 and Windows XP "
+            "x64 SP1 (WoW64 version)"
+        ): "2003sp1",
+        "; This is list of symbols added in Windows Vista": "vista",
+        "; This is list of symbols added in Windows 7": "7",
+        "; This is list of ordinal-only symbols added in Windows 7": "7",
+        "; This is list of symbols added in Windows 8": "8",
+        "; This is list of symbols added in Windows 10 (Threshold / 1507)": "10",
+        (
+            "; This is list of symbols added in Windows 10 November Update (Threshold "
+            "2 / 1511)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Anniversary Update "
+            "(Redstone / 1607)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Creators Update (Redstone 2 "
+            "/ 1703)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 Fall Creators Update "
+            "(Redstone 3 / 1709)"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 10 2022 Update (22H2) and "
+            "Windows 11 2022 Update (Sun Valley 2 / 22H2) (WoW64 version) (not "
+            "available in Windows 11 (Sun Valley / 21H2))"
+        ): "10",
+        (
+            "; This is list of symbols added in Windows 11 (Sun Valley / 21H2) (WoW64 "
+            "version)"
+        ): "11",
+        (
+            "; This is list of symbols added in Windows 11 2024 Update (Hudson Valley "
+            "/ 24H2) (WoW64 version)"
+        ): "11",
+        (
+            "; This is list of symbols added in Windows 11 2025 Update (Hudson Valley "
+            "2 / 25H2) (WoW64 version)"
+        ): "11",
+    },
+    "lib-common/msvcrt.def.in": {
+        (
+            "; List of I386 C++ mangled symbols which matches the first I386 version "
+            "of msvcrt.dll (Microsoft Visual C++ 4.2)"
+        ): "nt4.0",
+        (
+            "; This is list of symbols available in the original Microsoft Visual C++ "
+            "4.2 version of msvcrt.dll"
+        ): "nt4.0",
+        (
+            "; These symbols were added in Microsoft Visual C++ 5.0 SP1 and Windows 98 "
+            "First Edition OS system versions of msvcrt.dll"
+        ): "2000",
+        (
+            "; These symbols were added in Microsoft Visual C++ 6.0 and Windows 98 "
+            "Second Edition OS system versions of msvcrt.dll"
+        ): "2000",
+        (
+            "; These symbols were added in Windows ME and Windows 2000 OS system "
+            "versions of msvcrt.dll"
+        ): "2000",
+        (
+            "; These symbols were added in Windows 2000 SP4 OS system version of "
+            "msvcrt.dll"
+        ): "2000sp4",
+        (
+            "; These symbols were added in Windows XP OS system version of msvcrt.dll"
+        ): "xp",
+        (
+            "; These symbols were added in Windows Server 2003 OS system version of "
+            "msvcrt.dll"
+        ): "2003",
+        (
+            "; These symbols were added in Windows Server 2003 SP1 and Windows XP x64 "
+            "OS system version of msvcrt.dll"
+        ): "2003sp1",
+        (
+            "; These symbols were added in Windows Vista OS system version of "
+            "msvcrt.dll"
+        ): "vista",
+        "; These symbols were added in Windows 8 OS system version of msvcrt.dll": "8",
+        (
+            "; These symbols were added in Windows 8.1 OS system version of msvcrt.dll"
+        ): "8.1",
+        (
+            "; These symbols were added in arm64 Windows 10 but only for i386-chpe32 "
+            "OS system version of msvcrt.dll"
+        ): "never",
+        (
+            "; These symbols were added in Windows 11 21H2 OS system version of "
+            "msvcrt.dll"
+        ): "11",
+    },
+}
+
+# psapi, secur32, userenv, user32, ole32 and ws2_32 have no annotated
+# definitions, so these lists are their whole Windows 2000 SP4 tables: a name
+# not listed fails until someone checks it. Each name is also declared by the
+# pinned llvm-mingw headers at _WIN32_WINNT=0x0500 (NTDDI 0x05000400), which
+# declare neither WSAPoll (Vista) nor GetProductInfo (Vista).
+_NT31 = "Win32 API since Windows NT 3.1"
+_WINSOCK1 = "Winsock 1.1 function, in every ws2_32"
+_WINSOCK2 = "Winsock 2 function; ws2_32 ships since Windows NT 4.0"
+_LSA = "LSA logon API of Windows NT, exported by secur32 on 2000"
+_USERENV = "userenv profile API of Windows NT 4.0 and 2000"
+_PSAPI = "psapi of Windows NT 4.0, in 2000's system32"
+
+
+def _all(evidence: str, names: str) -> dict[str, str]:
+    return dict.fromkeys(names.split(), evidence)
+
+
+CHECKED_2000_EXPORTS: dict[str, dict[str, str]] = {
+    "ole32.dll": _all("COM task allocator, since Windows NT 3.51", "CoTaskMemFree"),
+    "psapi.dll": _all(
+        _PSAPI, "GetModuleBaseNameW GetModuleFileNameExW GetProcessMemoryInfo"
+    ),
+    "secur32.dll": {
+        **_all(
+            _LSA,
+            "LsaConnectUntrusted LsaDeregisterLogonProcess LsaFreeReturnBuffer "
+            "LsaLogonUser LsaLookupAuthenticationPackage",
+        ),
+        "TranslateNameW": "directory name translation, new in Windows 2000",
+    },
+    "user32.dll": _all(
+        _NT31,
+        "DispatchMessageA GetMessageA GetSystemMetrics MapVirtualKeyW TranslateMessage",
+    ),
+    "userenv.dll": _all(
+        _USERENV,
+        "CreateEnvironmentBlock DestroyEnvironmentBlock GetUserProfileDirectoryW "
+        "LoadUserProfileW UnloadUserProfile",
+    ),
+    "ws2_32.dll": {
+        **_all(
+            _WINSOCK1,
+            "bind closesocket connect getpeername getsockname getsockopt htonl "
+            "htons ioctlsocket listen ntohs select setsockopt shutdown socket "
+            "WSAGetLastError WSASetLastError WSAStartup",
+        ),
+        **_all(
+            _WINSOCK2,
+            "WSADuplicateSocketW WSAGetOverlappedResult WSAIoctl WSARecv "
+            "WSARecvFrom WSASend WSASendTo WSASocketW",
+        ),
+    },
+}
+
+
+def derive_export_table(
+    parsed: dict[DefFile, dict[str, list[str]]],
+    floor: str,
+    checked: dict[str, dict[str, str]],
+) -> ExportMap:
+    """The export table of NT release `floor`: from each parsed definition file
+    the names under headers of that release or older, plus the `checked` names.
+    Such files carry no ordinals, so the ordinal keys only number the names."""
+    last = NT_RELEASES.index(floor)
+    names: dict[str, set[str]] = {dll: set(found) for dll, found in checked.items()}
+    for def_file, sections in parsed.items():
+        releases = DEF_HEADER_RELEASES.get(def_file.file, {})
+        on_floor = names.setdefault(def_file.dll, set())
+        for header, listed in sections.items():
+            if header not in releases:
+                sys.exit(
+                    f"error: {def_file.file}: unclassified version header: {header!r}"
+                )
+            if NT_RELEASES.index(releases[header]) <= last:
+                on_floor.update(listed)
+        # A classified header the file no longer has was reworded or removed:
+        # its names may now sit under another section.
+        if missing := sorted(set(releases) - set(sections)):
+            sys.exit(
+                f"error: {def_file.file}: classified version header not found: "
+                f"{missing[0]!r}"
+            )
+    return {
+        dll: dict(enumerate(sorted(found), start=1)) for dll, found in names.items()
+    }
+
+
+class DerivedFloor(NamedTuple):
+    """A floor with no export dump: its table is derived from mingw-w64's
+    definition files and, for the DLLs they do not annotate, checked lists."""
+
+    label: str
+    release: str  # one of NT_RELEASES
+    checked: dict[str, dict[str, str]]
+
+
+Floor = ExportTable | DerivedFloor
+
+DERIVED_2000_SP4_X86 = DerivedFloor(
+    f"Windows 2000 SP4 x86 (derived from mingw-w64 {MINGW_W64_COMMIT[:8]})",
+    "2000sp4",
+    CHECKED_2000_EXPORTS,
+)
+
+# The floors each release preset's artifact must load on.
+IMPORT_FLOORS: dict[str, tuple[Floor, ...]] = {
+    "mingw-i686-release": (DERIVED_2000_SP4_X86, EXPORTS_XP_SP3_X86),
+    "mingw-x86_64-release": (EXPORTS_2003_X64,),
+    "windows-release": (EXPORTS_VISTA_X64,),
+}
+
+
+def load_floor(floor: Floor) -> ExportMap:
+    """The floor's export table, from files fetched and checked as needed."""
+    if isinstance(floor, ExportTable):
+        return parse_export_table(ensure_export_table(floor).read_text())
+    parsed = {d: parse_def(ensure_def_file(d).read_text(), d.file) for d in DEF_FILES}
+    return derive_export_table(parsed, floor.release, floor.checked)
 
 
 def parse_export_table(text: str) -> ExportMap:
@@ -742,21 +1502,33 @@ def import_text(imp: PEImport, tables: ExportMap) -> str:
     return f"{imp.dll}!#{imp.ordinal}" + (f" ({exported})" if exported else "")
 
 
-def judge_imports(imports: list[PEImport], tables: ExportMap, label: str) -> list[str]:
+def judge_imports(
+    imports: list[PEImport],
+    tables: ExportMap,
+    label: str,
+    *,
+    has_ordinals: bool = True,
+) -> list[str]:
     """Errors for every import the floor OS (`label`) does not export; empty
-    when all pass. An empty list fails: the import table was not read."""
+    when all pass. An empty list fails: the import table was not read. A derived
+    table (`has_ordinals` off) only numbers its names, so an import by ordinal
+    cannot be judged against it and fails."""
     if not imports:
         return ["no imports read: import table not read"]
     errors: list[str] = []
     for imp in sorted(
         set(imports), key=lambda i: (i.dll, i.name or "", i.ordinal or 0)
     ):
-        what = ("delay-load " if imp.delay else "") + import_text(imp, tables)
+        # A derived table's numbers would put a wrong name beside an ordinal.
+        named = tables if has_ordinals else {}
+        what = ("delay-load " if imp.delay else "") + import_text(imp, named)
         if imp.dll not in tables:
             errors.append(f"{what}: no export table for {imp.dll} in {label}")
         elif imp.name is not None:
             if not table_has_name(tables, imp.dll, imp.name):
                 errors.append(f"{what} is not exported by {label}")
+        elif not has_ordinals:
+            errors.append(f"{what}: ordinal imports cannot be judged against {label}")
         elif imp.ordinal not in tables[imp.dll]:
             errors.append(f"{what} is not an ordinal of {label}")
     return errors
@@ -4776,7 +5548,7 @@ def cmd_verify_static(preset: str, *, smoke: bool = True) -> None:
 
 
 # ---------------------------------------------------------------------------
-# verify-imports: every import judged against the floor OS's export table
+# verify-imports: every import judged against its floor OSes' export tables
 # ---------------------------------------------------------------------------
 def _read_imports(preset: str) -> list[PEImport]:
     binary = daemon_binary(preset)
@@ -4871,15 +5643,42 @@ def _dumpbin(binary: Path, option: str) -> str:
     return out.replace("\r", "")
 
 
+# ntdll's keyed events, by their Nt and Zw names: absent from Windows 2000 and
+# undocumented everywhere, and the synchronisation fallbacks do without them.
+# They would be looked up at run time, so the whole binary is searched, not the
+# import table.
+KEYED_EVENT_NAMES: frozenset[str] = frozenset(
+    {
+        "NtCreateKeyedEvent",
+        "NtOpenKeyedEvent",
+        "NtReleaseKeyedEvent",
+        "NtWaitForKeyedEvent",
+        "ZwCreateKeyedEvent",
+        "ZwOpenKeyedEvent",
+        "ZwReleaseKeyedEvent",
+        "ZwWaitForKeyedEvent",
+    }
+)
+
+
+def keyed_event_names(data: bytes) -> list[str]:
+    """The keyed-event names found in `data`, as ASCII or UTF-16LE."""
+    return sorted(
+        name
+        for name in KEYED_EVENT_NAMES
+        if name.encode("ascii") in data or name.encode("utf-16-le") in data
+    )
+
+
 def cmd_verify_imports(preset: str) -> None:
-    table = IMPORT_FLOORS.get(preset)
-    if table is None or (preset == "windows-release" and not IS_WINDOWS):
+    floors = IMPORT_FLOORS.get(preset)
+    if floors is None or (preset == "windows-release" and not IS_WINDOWS):
         sys.exit(
             f"error: verify-imports takes {', '.join(IMPORT_FLOORS)} "
             "(windows-release on Windows only)"
         )
     imports = _read_imports(preset)
-    tables = parse_export_table(ensure_export_table(table).read_text())
+    loaded = [(floor, load_floor(floor)) for floor in floors]
     per_dll: dict[str, int] = {}
     for imp in imports:
         per_dll[imp.dll] = per_dll.get(imp.dll, 0) + 1
@@ -4888,17 +5687,31 @@ def cmd_verify_imports(preset: str) -> None:
         + ", ".join(f"{d} {n}" for d, n in sorted(per_dll.items()))
         + ")"
     )
-    ordinals = sorted(import_text(i, tables) for i in imports if i.ordinal is not None)
+    # Only a dumped table can say which function an ordinal is.
+    dumped = next((t for f, t in loaded if isinstance(f, ExportTable)), {})
+    ordinals = sorted(import_text(i, dumped) for i in imports if i.ordinal is not None)
     if ordinals:
         print(f"ordinals: {', '.join(ordinals)}")
-    errors = judge_imports(imports, tables, table.label)
-    if preset == "windows-release":
+    errors: list[str] = []
+    for floor, table in loaded:
+        found = judge_imports(
+            imports, table, floor.label, has_ordinals=isinstance(floor, ExportTable)
+        )
+        if not found:
+            print(f"import floor: {floor.label}: pass")
+        errors += found
+    if is_mingw_preset(preset):
+        binary = daemon_binary(preset)
+        keyed = keyed_event_names(binary.read_bytes())
+        if not keyed:
+            print("keyed-event names: none: pass")
+        errors += [f"{binary} names {name} (keyed event)" for name in keyed]
+    else:
         stamp = pe_stamp_dumpbin(_dumpbin(daemon_binary(preset), "/headers"))
         errors += judge_msvc_stamp(stamp)
         errors += judge_native_imports(imports)
     if errors:
         sys.exit("error: " + "; ".join(errors))
-    print(f"import floor: {table.label}: pass")
     if preset == "windows-release":
         print(
             f"PE stamp {'.'.join(MSVC_PE_STAMP)}: pass; "
