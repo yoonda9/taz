@@ -92,10 +92,12 @@ TAZ layer.
   pins another one.
 - **Legacy XP patches are guard-only:** each change sits in
   `#if TAZ_LEGACY_FALLBACKS` (`TAZ_FORCE_LEGACY` nested inside), with the
-  upstream lines verbatim in the `#else` branch. `just libuv-patches check`
-  applies the recipe's series to a fresh tree (`out/libuv-check/`), undefines
-  both macros and fails unless the result is byte-identical to the `pristine`
-  tag, so the off-build stays upstream libuv.
+  upstream lines verbatim in the `#else` branch. A function the target lacks is
+  looked up at run time, and a DLL only one path needs (dbghelp, for the
+  SIGQUIT dump) is loaded from system32 on first use.
+  `just libuv-patches check` applies the recipe's series to a fresh tree
+  (`out/libuv-check/`), undefines both macros and fails unless the result is
+  byte-identical to the `pristine` tag, so the off-build stays upstream libuv.
 - **`just libuv-test [stock|legacy|forced]`:** builds the recipe's series with
   the recipe's own definitions (`TAZ_DEFINES` in its `conanfile.py`) and runs
   libuv's `uv_run_tests_a` one test at a time, each from a clean tree, so a
@@ -117,8 +119,8 @@ out/libuv-test/stock/results.json`, a flake the baseline shares is
   accept the same list.
 - **`just libuv-imports <variant>`** (Windows, after `just win libuv-test` with
   `--build-only`): reads libuv's static lib with `dumpbin`. The legacy and
-  forced libs must import none of the post-XP functions in
-  `LIBUV_LEGACY_IMPORTS` (`_snwprintf_s` included), which the patches look up at
+  forced libs must import none of the post-XP functions, or the ones Windows 2000
+  lacks, in `LIBUV_LEGACY_IMPORTS` (`_snwprintf_s` included), which the patches look up at
   runtime or replace at compile time; stock must still import the native ones.
   The legacy and forced libs must also name none of the 12 SRW-lock, condition-variable and
   InitOnce functions (`LIBUV_LEGACY_SYNC_NAMES`) in their bytes, since the
@@ -208,22 +210,31 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   binary may import is `verify-imports`' judgement, not this recipe's.
 - `just verify-imports [preset]` — judges every import of a Windows release
   artifact (ordinal and delay-load ones included) against the export table of
-  its floor OS, an allowlist: a DLL, name or ordinal the floor does not
-  export fails, naming the DLL, the function and the table. Floors:
-  `mingw-i686-release` Windows XP SP3 x86, `mingw-x86_64-release` Server 2003
-  / XP x64, `windows-release` Vista x64. Linux takes the mingw presets
-  (`llvm-readobj`, default `mingw-x86_64-release`); Windows takes
+  its floor OS, an allowlist: a DLL, name or ordinal the floor does not export
+  fails, naming the DLL, the function and the table. Floors:
+  `mingw-i686-release` both Windows 2000 SP4 x86 and Windows XP SP3 x86,
+  `mingw-x86_64-release` Server 2003 / XP x64, `windows-release` Vista x64. On
+  a mingw preset it also searches the whole `tazd.exe`, ASCII and UTF-16LE, for
+  the four ntdll keyed-event names, and any one fails it. Linux takes the mingw
+  presets (`llvm-readobj`, default `mingw-x86_64-release`); Windows takes
   `windows-release` (`dumpbin`), where it also checks the PE stamp is 6.0 and
   that the stock build still imports the 18 libuv functions in
   `LIBUV_NATIVE_IMPORTS` (a fallback leaking into the `legacy_fallbacks=off`
   build fails it). It prints each artifact's import count. The tables are
-  YY-Thunks' export dumps (MIT), fetched into `TAZ_CACHE_DIR` on first use
-  (or by `just export-tables`, which the tests that read them need) and
-  checked against the pinned sha256, never vendored. The table is the whole
-  judgement: a name the floor really exports passes, so the x86_64 build may
-  import `GetCurrentProcessorNumber`, `ReOpenFile`, `RegGetValueA/W` and
-  `NeedCurrentDirectoryForExePathA/W` (all on 2003 x64), and both may import
-  `SystemFunction036`; `just libuv-imports` still keeps libuv's libs to
+  YY-Thunks' export dumps (MIT), fetched into `TAZ_CACHE_DIR` on first use (or
+  by `just export-tables`, which the tests that read them need) and checked
+  against the pinned sha256, never vendored. Windows 2000 SP4 has no dump, so
+  its table is derived from mingw-w64's `kernel32.def`, `advapi32.def` and
+  `msvcrt.def.in` (i386 view), pinned and fetched the same way: each version
+  header is classified in `DEF_HEADER_RELEASES`, and an unclassified one fails.
+  psapi, secur32, userenv, user32, ole32 and ws2_32, which mingw-w64 does not
+  annotate, have checked lists (`CHECKED_2000_EXPORTS`); any other DLL has no
+  2000 table, so importing from it fails. The table is the whole judgement: a
+  name the floor really exports passes, so the x86_64 build may import
+  `GetCurrentProcessorNumber`, `ReOpenFile`, `RegGetValueA/W` and
+  `NeedCurrentDirectoryForExePathA/W` (all on 2003 x64) and
+  `SystemFunction036`, which the i686 build may not import (XP has it, 2000
+  does not); `just libuv-imports` still keeps libuv's libs to
   `LIBUV_LEGACY_IMPORTS`.
 - `just libuv-patches check` — also a CI step (the Linux GCC job): the guard-only
   proof described above.
@@ -283,6 +294,7 @@ Every version is exact and bumped by hand (no update bot). Where each lives:
 | musl toolchain (Bootlin)      | `tools/dev.py` `MUSL_TOOLCHAINS[<arch>]` `name` + `sha256`    | edit each arch's row (see below)         |
 | llvm-mingw toolchain          | `tools/dev.py` `MINGW_TOOLCHAIN` release + `sha256`           | edit both (see below)                    |
 | Floor-OS export tables        | `tools/dev.py` `YY_THUNKS_COMMIT` + each `EXPORTS_*` sha256   | edit the commit and the three digests    |
+| Windows 2000 floor's sources  | `tools/dev.py` `MINGW_W64_COMMIT` + each `DEF_FILES` sha256   | edit both, then classify any new header  |
 
 A musl toolchain bump also updates `compiler.version` in all three
 `daemon/profiles/linux-musl{,-i686,-aarch64}` profiles and the musl section of
