@@ -25,6 +25,17 @@ target_link_libraries(taz_test_treeparent PRIVATE taz_warnings libuv::uv_a)
 add_executable(taz_test_exiter exiter.c)
 target_link_libraries(taz_test_exiter PRIVATE taz_warnings)
 
+# Cross-platform helper for the remote suite: prints its argv, copies stdin,
+# writes stderr, reports env and cwd, emits N bytes and exits with a chosen
+# status, so a target without a shell or Python can still be driven.
+# Test-only, not installed.
+add_executable(taz_test_echo echo.c)
+target_link_libraries(taz_test_echo PRIVATE taz_warnings)
+if(WIN32)
+    # GetUserNameA (the whoami action) lives in advapi32.
+    target_link_libraries(taz_test_echo PRIVATE advapi32)
+endif()
+
 # The printf conversions the daemon uses, checked against the C99 results.
 # Plain C, so it formats through the same CRT configuration as the daemon.
 add_executable(taz_test_format format_conformance.c)
@@ -82,7 +93,7 @@ target_include_directories(taz_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
 # The tests spawn these from their own directory (helpers.h), so they must be
 # built whenever taz_tests is.
 add_dependencies(taz_tests taz_test_sleeper taz_test_grandchild
-                 taz_test_treeparent taz_test_exiter)
+                 taz_test_treeparent taz_test_exiter taz_test_echo)
 
 gtest_discover_tests(taz_tests)
 

@@ -172,6 +172,23 @@ _test-c-guard preset:
 test-py *args:
     uv run pytest {{ args }}
 
+# Run tests/remote against a tazd already listening at HOST:PORT. Extra args go
+# to pytest verbatim, so a Windows path keeps its backslashes (--remote-tmp DIR,
+# --remote-helpers DIR, --remote-restart, ...); see docs/remote-testing.md.
+[positional-arguments]
+test-remote target *args:
+    uv run pytest tests/remote --remote "$@"
+
+# Start the given tazd on loopback with a free port and run tests/remote against
+# it, with a local temp dir and the helpers of the binary's own build tree.
+test-remote-local tazd *args:
+    {{ dev }} test-remote-local {{ tazd }} {{ args }}
+
+# Build preset, then run tests/remote against its tazd alone in a FROM scratch
+# docker container (loopback only). A missing docker fails under CI=1.
+test-remote-container preset=release *args: (build preset)
+    {{ dev }} test-remote-container {{ preset }} {{ args }}
+
 # Run all tests
 test: test-c test-py
 

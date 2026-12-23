@@ -56,6 +56,10 @@ Subcommands:
     valgrind-py --daemon PATH   run the marked Valgrind integration subset (pytest)
     test-py-system [--daemon PATH] [--timeout S] [PYTEST ARGS...]   Windows: run the
                          RUN_AS rows with pytest as SYSTEM (one-shot scheduled task)
+    test-remote-local TAZD [PYTEST ARGS...]   run tests/remote against TAZD started
+                         on loopback, with its build tree's helpers
+    test-remote-container [PRESET] [PYTEST ARGS...]   run tests/remote against the
+                         preset's tazd alone in a FROM scratch docker container
     coverage --build-dir DIR   gcovr report for a coverage-instrumented build
     doctor               report tools mise cannot provide / missing pinned tools
     clean                remove daemon build directories
@@ -99,6 +103,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
 import traceback
@@ -109,7 +114,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from functools import partial
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import NamedTuple, NoReturn, TextIO
+from typing import IO, NamedTuple, NoReturn, TextIO
 
 import psutil
 import yaml
@@ -1957,6 +1962,7 @@ _BUILD_TREE_TEST_EXES = (
     "taz_test_grandchild",
     "taz_test_treeparent",
     "taz_test_exiter",
+    "taz_test_echo",
     "taz_test_format",
 )
 
@@ -5351,6 +5357,221 @@ def _verify_static_smoke(binary: Path) -> None:
             subprocess.run([docker, "rmi", "-f", tag], check=False)
 
 
+# ---------------------------------------------------------------------------
+# remote suite recipes (tests/remote)
+# ---------------------------------------------------------------------------
+REMOTE_CONTAINER_PORT = 5555
+REMOTE_CONTAINER_TMP = "/scratch"
+REMOTE_READY_TIMEOUT = 30.0
+REMOTE_CONTAINER_USERS = (
+    "root:x:0:0:root:/:/nonexistent\nnobody:x:65534:65534:nobody:/:/nonexistent\n"
+)
+REMOTE_CONTAINER_GROUPS = "root:x:0:\nnogroup:x:65534:\n"
+
+
+def remote_pytest_cmd(
+    target: str, *, tmp: str, helpers: Path, extra: Sequence[str] = ()
+) -> list[str]:
+    """The pytest command line for one run of tests/remote against `target`."""
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "tests/remote",
+        "--remote",
+        target,
+        "--remote-tmp",
+        tmp,
+        "--remote-helpers",
+        str(helpers),
+        *extra,
+    ]
+
+
+def remote_helpers_dir(binary: Path) -> Path:
+    """The helper binaries a build tree keeps next to its tazd."""
+    return binary.parent / "tests"
+
+
+def remote_container_dockerfile(binary_name: str) -> str:
+    """A FROM scratch image of the daemon alone: no shell, no libc, no /tmp.
+    Only a two-line passwd and group, since RUN_AS resolves a uid through them
+    and every real Linux target has them."""
+    return (
+        "FROM scratch\n"
+        f"COPY {binary_name} /tazd\n"
+        "COPY passwd group /etc/\n"
+        f"EXPOSE {REMOTE_CONTAINER_PORT}\n"
+        f'ENTRYPOINT ["/tazd", "--host", "0.0.0.0", "--port", '
+        f'"{REMOTE_CONTAINER_PORT}"]\n'
+    )
+
+
+def remote_container_run_cmd(docker: str, tag: str, name: str) -> list[str]:
+    """Detached, as root, with an init (orphans are reaped as on a real host,
+    not left as zombies of PID 1), on a writable and executable tmpfs,
+    published on loopback only (the daemon has no authentication)."""
+    return [
+        docker,
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        name,
+        "--user",
+        "0",
+        "--tmpfs",
+        f"{REMOTE_CONTAINER_TMP}:rw,exec,size=256m",
+        "-p",
+        f"127.0.0.1::{REMOTE_CONTAINER_PORT}",
+        tag,
+    ]
+
+
+def parse_docker_port(text: str) -> int:
+    """The host port from `docker port NAME PORT/tcp` output."""
+    for line in text.splitlines():
+        host, sep, port = line.strip().rpartition(":")
+        if sep and host in {"127.0.0.1", "[::1]"} and port.isdigit():
+            return int(port)
+    raise ValueError(f"no loopback port mapping in {text!r}")
+
+
+def wait_for_container_listening(
+    docker: str, name: str, timeout: float = REMOTE_READY_TIMEOUT
+) -> None:
+    """Wait until the container's tazd prints LISTENING. A connect proves
+    nothing: docker's proxy accepts on the published port as soon as the
+    container starts, whether or not the daemon listens yet."""
+    deadline = time.monotonic() + timeout
+    while True:
+        logs = subprocess.run(
+            [docker, "logs", name], capture_output=True, text=True, check=False
+        )
+        if "LISTENING port=" in f"{logs.stdout}{logs.stderr}":
+            return
+        if time.monotonic() > deadline:
+            sys.exit(
+                f"error: the container's tazd never printed LISTENING "
+                f"(logs: {logs.stdout!r} {logs.stderr!r})"
+            )
+        time.sleep(0.2)
+
+
+def _first_line(stream: IO[bytes], timeout: float) -> bytes:
+    """`stream`'s first line, or b"" if none arrives within `timeout`."""
+    box: list[bytes] = []
+    reader = threading.Thread(target=lambda: box.append(stream.readline()), daemon=True)
+    reader.start()
+    reader.join(timeout)
+    return box[0] if box else b""
+
+
+def cmd_test_remote_local(tazd: Path, extra: Sequence[str]) -> None:
+    """Run the remote suite against `tazd` started on loopback here: same
+    host, so it guards the target-OS expectations, not the separation."""
+    tazd = tazd.resolve()
+    if not tazd.is_file():
+        sys.exit(f"error: daemon binary not found: {tazd}")
+    helpers = remote_helpers_dir(tazd)
+    if not helpers.is_dir():
+        sys.exit(f"error: no helper directory next to the daemon: {helpers}")
+    if sys.platform == "win32" and "--remote-restart" in extra:
+        sys.exit(
+            "error: --remote-restart needs a separate target on Windows: RESTART "
+            "starts a successor tazd that this recipe cannot stop"
+        )
+    # Cleanup errors must not hide pytest's exit status.
+    with tempfile.TemporaryDirectory(
+        prefix="taz-remote-local-", ignore_cleanup_errors=True
+    ) as tmp:
+        log_path = Path(tmp) / "tazd.stderr"
+        with log_path.open("wb") as log:
+            proc = subprocess.Popen(
+                [str(tazd), "--host", "127.0.0.1", "--port", "0"],
+                stdout=subprocess.PIPE,
+                stderr=log,
+            )
+        try:
+            line = (
+                _first_line(proc.stdout, REMOTE_READY_TIMEOUT)
+                if proc.stdout is not None
+                else b""
+            )
+            m = re.search(rb"LISTENING port=(\d+)", line)
+            if m is None:
+                sys.exit(f"error: daemon never printed LISTENING (got {line!r})")
+            cmd = remote_pytest_cmd(
+                f"127.0.0.1:{int(m.group(1))}", tmp=tmp, helpers=helpers, extra=extra
+            )
+            rc = run(cmd, check=False)
+            if rc != 0:
+                tail = log_path.read_bytes()[-4000:].decode("utf-8", "replace")
+                print(f"--- tazd stderr (last 4000 bytes) ---\n{tail}")
+                sys.exit(rc)
+        finally:
+            kill_tree(proc.pid)
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+            # A helper the daemon orphaned: Windows does not reparent it, so
+            # kill_tree misses it, and it would keep the directory busy.
+            kill_running_under(Path(tmp))
+
+
+def cmd_test_remote_container(preset: str, extra: Sequence[str]) -> None:
+    """Run the remote suite against the preset's tazd alone in a FROM scratch
+    container. The helpers reach it over FILE_PUT, as on a real target."""
+    docker = shutil.which("docker")
+    if docker is None:
+        message = "docker not found on PATH; cannot run the container remote suite"
+        if IN_CI:
+            sys.exit(f"error: {message}")
+        print(f"warning: {message}; skipping")
+        return
+    binary = daemon_binary(preset)
+    if not binary.is_file():
+        sys.exit(f"error: daemon binary not found: {binary}")
+    helpers = remote_helpers_dir(binary)
+    if not helpers.is_dir():
+        sys.exit(f"error: no helper directory next to the daemon: {helpers}")
+    suffix = f"{os.getpid()}-{secrets.token_hex(3)}"
+    tag = name = f"taz-remote-{suffix}"
+    with tempfile.TemporaryDirectory(dir=binary.parent) as tmp:
+        ctx = Path(tmp)
+        shutil.copy2(binary, ctx / binary.name)
+        (ctx / "Dockerfile").write_text(remote_container_dockerfile(binary.name))
+        (ctx / "passwd").write_text(REMOTE_CONTAINER_USERS)
+        (ctx / "group").write_text(REMOTE_CONTAINER_GROUPS)
+        try:
+            run([docker, "build", "-q", "-t", tag, str(ctx)])
+            run(remote_container_run_cmd(docker, tag, name))
+            shown = subprocess.run(
+                [docker, "port", name, f"{REMOTE_CONTAINER_PORT}/tcp"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if shown.returncode != 0:
+                subprocess.run([docker, "logs", "--tail", "40", name], check=False)
+                sys.exit(f"error: the container has no port mapping: {shown.stderr}")
+            port = parse_docker_port(shown.stdout)
+            wait_for_container_listening(docker, name)
+            cmd = remote_pytest_cmd(
+                f"127.0.0.1:{port}",
+                tmp=REMOTE_CONTAINER_TMP,
+                helpers=helpers,
+                extra=extra,
+            )
+            rc = run(cmd, check=False)
+            if rc != 0:
+                subprocess.run([docker, "logs", "--tail", "40", name], check=False)
+                sys.exit(rc)
+        finally:
+            subprocess.run([docker, "rm", "-f", name], check=False)
+            subprocess.run([docker, "rmi", "-f", tag], check=False)
+
+
 # The system DLLs a Windows tazd.exe may import (anything else is a runtime
 # dependency the target machine may not have).
 WINDOWS_SYSTEM_DLLS: frozenset[str] = frozenset(
@@ -6157,6 +6378,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         "readelf static checks still run. For cross-built binaries this host "
         "cannot execute, e.g. aarch64 on x86_64.",
     )
+    sub.add_parser(
+        "test-remote-local", help="run tests/remote against a local loopback tazd"
+    )
+    sub.add_parser(
+        "test-remote-container", help="run tests/remote against a FROM scratch tazd"
+    )
     p = sub.add_parser("smoke-prebuilt")
     p.add_argument("preset")
     p = sub.add_parser("test-prebuilt")
@@ -6179,6 +6406,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     # Likewise test-py-system, whose pytest arguments may start with a flag.
     if raw and raw[0] == "test-py-system":
         cmd_test_py_system(*split_system_lane_args(raw[1:]))
+        return
+
+    # test-remote-local / test-remote-container end in pytest arguments, which
+    # may start with a flag.
+    if raw and raw[0] == "test-remote-local":
+        if len(raw) < 2:
+            sys.exit("usage: test-remote-local TAZD [PYTEST ARGS...]")
+        cmd_test_remote_local(Path(raw[1]), raw[2:])
+        return
+    if raw and raw[0] == "test-remote-container":
+        rest = raw[1:]
+        preset = (
+            rest.pop(0)
+            if rest and not rest[0].startswith("-")
+            else "linux-musl-release"
+        )
+        cmd_test_remote_container(preset, rest)
         return
 
     args = parser.parse_args(raw)

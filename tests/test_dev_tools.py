@@ -5382,6 +5382,7 @@ _TEST_SET = (
     "tests/taz_test_grandchild.exe",
     "tests/taz_test_treeparent.exe",
     "tests/taz_test_exiter.exe",
+    "tests/taz_test_echo.exe",
     "tests/taz_test_format.exe",
     "libuv-test/stock/build/uv_run_tests_a.exe",
     "libuv-test/stock/build/uv_run_tests_a_no_ext",
@@ -5987,6 +5988,40 @@ def test_ci_windows_release_bundle_waits_for_verify_imports() -> None:
         "steps.release-verify-imports.outcome == 'success'"
         in steps["release-bundle"]["if"]
     )
+
+
+def test_ci_linux_release_bundle_waits_for_the_container_run() -> None:
+    steps = {s["id"]: s for s in _ci_job("linux")["steps"] if "id" in s}
+    remote = steps["release-test-remote"]
+    assert remote["run"] == "just test-remote-container ${{ matrix.conan-preset }}"
+    assert "contains(matrix.checks, 'release')" in remote["if"]
+    assert "continue-on-error" not in remote
+    assert (
+        "steps.release-test-remote.outcome == 'success'"
+        in (steps["release-bundle"]["if"])
+    )
+
+
+def test_ci_windows_release_bundle_waits_for_the_local_remote_run() -> None:
+    steps = {s["id"]: s for s in _ci_job("windows")["steps"] if "id" in s}
+    remote = steps["release-test-remote"]
+    assert remote["run"] == (
+        "just test-remote-local daemon/build/windows-release/tazd.exe"
+    )
+    assert "contains(matrix.checks, 'release')" in remote["if"]
+    assert "continue-on-error" not in remote
+    assert (
+        "steps.release-test-remote.outcome == 'success'"
+        in (steps["release-bundle"]["if"])
+    )
+
+
+def test_ci_aarch64_has_no_remote_step() -> None:
+    # Recorded in decisions.md: the job cross-builds on x86_64, no docker run
+    # of the foreign binary is possible there, and the native arm job already
+    # runs the same Python suite against it.
+    runs = [s.get("run", "") for s in _ci_job("linux-arm-test")["steps"]]
+    assert not [r for r in runs if "test-remote" in r]
 
 
 _FORCED = "windows-forced-legacy-debug"
@@ -7436,3 +7471,252 @@ def test_verify_imports_scans_a_real_cross_built_exe_for_keyed_events(
     else:
         dev.cmd_verify_imports(preset)
         assert "keyed-event names: none: pass" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# remote suite recipes
+# ---------------------------------------------------------------------------
+def test_remote_pytest_cmd_carries_every_option(tmp_path: Path) -> None:
+    cmd = dev.remote_pytest_cmd(
+        "127.0.0.1:99", tmp="/scratch", helpers=tmp_path, extra=["-q", "-k", "x"]
+    )
+    assert cmd[1:4] == ["-m", "pytest", "tests/remote"]
+    assert cmd[4:10] == [
+        "--remote",
+        "127.0.0.1:99",
+        "--remote-tmp",
+        "/scratch",
+        "--remote-helpers",
+        str(tmp_path),
+    ]
+    assert cmd[10:] == ["-q", "-k", "x"]
+
+
+def test_remote_container_image_is_the_daemon_and_two_id_files() -> None:
+    text = dev.remote_container_dockerfile("tazd")
+    assert text.startswith("FROM scratch\n")
+    assert "COPY tazd /tazd\n" in text
+    assert "COPY passwd group /etc/\n" in text
+    assert "RUN" not in text
+    assert '"--host", "0.0.0.0"' in text
+
+
+def test_remote_container_run_is_loopback_only_root_with_exec_tmpfs() -> None:
+    cmd = dev.remote_container_run_cmd("docker", "img", "ctr")
+    assert cmd[:3] == ["docker", "run", "-d"]
+    assert "--init" in cmd
+    assert cmd[cmd.index("--user") + 1] == "0"
+    assert ":rw,exec," in cmd[cmd.index("--tmpfs") + 1]
+    publish = cmd[cmd.index("-p") + 1]
+    assert publish == f"127.0.0.1::{dev.REMOTE_CONTAINER_PORT}"
+    assert cmd[-1] == "img"
+
+
+@pytest.mark.parametrize(
+    ("text", "port"),
+    [("127.0.0.1:32770\n", 32770), ("0.0.0.0:1\n[::1]:4242\n", 4242)],
+)
+def test_parse_docker_port(text: str, port: int) -> None:
+    assert dev.parse_docker_port(text) == port
+
+
+def test_parse_docker_port_refuses_a_non_loopback_mapping() -> None:
+    with pytest.raises(ValueError, match="loopback"):
+        dev.parse_docker_port("0.0.0.0:32770\n")
+
+
+def _stub_container_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> tuple[list[list[str]], list[list[str]]]:
+    binary = tmp_path / "daemon" / "build" / "p" / "tazd"
+    (binary.parent / "tests").mkdir(parents=True)
+    binary.write_bytes(b"x")
+    monkeypatch.setattr(dev, "daemon_binary", lambda _preset: binary)
+    monkeypatch.setattr(dev.shutil, "which", lambda _name: "docker")
+    monkeypatch.setattr(dev, "wait_for_container_listening", lambda *_a, **_k: None)
+    ran: list[list[str]] = []
+    subs: list[list[str]] = []
+
+    def fake_run(cmd: Sequence[str | Path], **_kw: Any) -> int:
+        ran.append([str(c) for c in cmd])
+        return 0
+
+    def fake_subprocess(cmd: Sequence[str], **_kw: Any) -> Any:
+        subs.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="127.0.0.1:4321\n")
+
+    monkeypatch.setattr(dev, "run", fake_run)
+    monkeypatch.setattr(dev.subprocess, "run", fake_subprocess)
+    return ran, subs
+
+
+def test_container_recipe_runs_the_suite_and_always_removes_both(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ran, subs = _stub_container_env(monkeypatch, tmp_path)
+    dev.cmd_test_remote_container("p", ["-q"])
+    suite = next(c for c in ran if "tests/remote" in c)
+    assert suite[suite.index("--remote") + 1] == "127.0.0.1:4321"
+    assert suite[suite.index("--remote-tmp") + 1] == dev.REMOTE_CONTAINER_TMP
+    assert suite[-1] == "-q"
+    assert next(c for c in subs if "rm" in c)[:3] == ["docker", "rm", "-f"]
+    assert any(c[:3] == ["docker", "rmi", "-f"] for c in subs)
+
+
+def test_container_recipe_cleans_up_when_the_suite_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _, subs = _stub_container_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(
+        dev,
+        "run",
+        lambda cmd, **_kw: 3 if "tests/remote" in " ".join(map(str, cmd)) else 0,
+    )
+    with pytest.raises(SystemExit) as exc:
+        dev.cmd_test_remote_container("p", [])
+    assert exc.value.code == 3
+    assert any(c[:3] == ["docker", "rm", "-f"] for c in subs)
+    assert any(c[:3] == ["docker", "rmi", "-f"] for c in subs)
+
+
+@pytest.mark.parametrize(("ci", "fails"), [(True, True), (False, False)])
+def test_container_recipe_without_docker(
+    monkeypatch: pytest.MonkeyPatch, ci: bool, fails: bool
+) -> None:
+    monkeypatch.setattr(dev.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(dev, "IN_CI", ci)
+    if fails:
+        with pytest.raises(SystemExit, match="docker not found"):
+            dev.cmd_test_remote_container("p", [])
+    else:
+        dev.cmd_test_remote_container("p", [])
+
+
+def test_container_wait_reads_the_daemons_listening_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    outputs = iter(["", "", "LISTENING port=5555\n"])
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: Sequence[str], **_kw: Any) -> Any:
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout=next(outputs), stderr="")
+
+    monkeypatch.setattr(dev.subprocess, "run", fake_run)
+    monkeypatch.setattr(dev.time, "sleep", lambda _s: None)
+    dev.wait_for_container_listening("docker", "c1", timeout=5)
+    assert calls == [["docker", "logs", "c1"]] * 3
+
+
+def test_container_wait_gives_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        dev.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(dev.time, "sleep", lambda _s: None)
+    with pytest.raises(SystemExit, match="never printed LISTENING"):
+        dev.wait_for_container_listening("docker", "c1", timeout=0)
+
+
+def test_local_recipe_refuses_restart_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    (tmp_path / "tazd").write_bytes(b"x")
+    (tmp_path / "tests").mkdir()
+    monkeypatch.setattr(dev.sys, "platform", "win32")
+    with pytest.raises(SystemExit, match="successor"):
+        dev.cmd_test_remote_local(tmp_path / "tazd", ["--remote-restart"])
+
+
+def test_local_recipe_needs_a_daemon_and_its_helpers(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match="not found"):
+        dev.cmd_test_remote_local(tmp_path / "tazd", [])
+    (tmp_path / "tazd").write_bytes(b"x")
+    with pytest.raises(SystemExit, match="helper directory"):
+        dev.cmd_test_remote_local(tmp_path / "tazd", [])
+
+
+def test_local_recipe_starts_on_loopback_and_stops_the_daemon(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    daemon = tmp_path / "tazd"
+    daemon.write_bytes(b"x")
+    (tmp_path / "tests").mkdir()
+    started: list[list[str]] = []
+    killed: list[int] = []
+
+    class FakeProc:
+        pid = 77
+        stdout = io.BytesIO(b"LISTENING port=4545\n")
+
+        def __init__(self, argv: list[str], **_kw: Any) -> None:
+            started.append(argv)
+
+        def wait(self) -> int:
+            return 0
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(dev.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(dev, "kill_tree", killed.append)
+
+    def fake_run(cmd: Sequence[str | Path], **_kw: Any) -> int:
+        ran.append([str(c) for c in cmd])
+        return 0
+
+    swept: list[Path] = []
+
+    def fake_sweep(directory: Path) -> list[int]:
+        swept.append(directory)
+        return []
+
+    monkeypatch.setattr(dev, "run", fake_run)
+    monkeypatch.setattr(dev, "kill_running_under", fake_sweep)
+    dev.cmd_test_remote_local(daemon, ["-q"])
+    assert started[0][1:] == ["--host", "127.0.0.1", "--port", "0"]
+    tmp = ran[0][ran[0].index("--remote-tmp") + 1]
+    assert ran[0][ran[0].index("--remote") + 1] == "127.0.0.1:4545"
+    assert killed == [77]
+    # Orphaned helpers under the scratch root go too, before it is removed.
+    assert swept == [Path(tmp)]
+
+
+def test_local_recipe_exits_with_the_suites_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    daemon = tmp_path / "tazd"
+    daemon.write_bytes(b"x")
+    (tmp_path / "tests").mkdir()
+
+    class FakeProc:
+        pid = 78
+        stdout = io.BytesIO(b"LISTENING port=4546\n")
+
+        def __init__(self, argv: list[str], **_kw: Any) -> None:
+            pass
+
+        def wait(self) -> int:
+            return 0
+
+    monkeypatch.setattr(dev.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(dev, "kill_tree", lambda _pid: None)
+    monkeypatch.setattr(dev, "kill_running_under", lambda _d: [])
+    monkeypatch.setattr(dev, "run", lambda _cmd, **_kw: 5)
+    with pytest.raises(SystemExit) as exc:
+        dev.cmd_test_remote_local(daemon, [])
+    assert exc.value.code == 5
+
+
+def test_justfile_remote_recipes_exist() -> None:
+    text = (Path(__file__).resolve().parent.parent / "justfile").read_text()
+    # Positional arguments keep a Windows path's backslashes away from sh.
+    assert re.search(
+        r"^\[positional-arguments\]\ntest-remote target \*args:\n"
+        r'    uv run pytest tests/remote --remote "\$@"$',
+        text,
+        re.M,
+    )
+    assert re.search(r"^test-remote-local tazd \*args:", text, re.M)
+    assert re.search(
+        r"^test-remote-container preset=release \*args: \(build", text, re.M
+    )

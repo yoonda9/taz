@@ -255,9 +255,15 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
         run: just verify-static ${{ matrix.conan-preset }}
 
+      # The static binary alone in a FROM scratch container, tested over the
+      # network the way a remote target is.
+      - id: release-test-remote
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
+        run: just test-remote-container ${{ matrix.conan-preset }}
+
       # Only a binary that passed every check above is published.
       - id: release-bundle
-        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-verify.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-verify.outcome == 'success' && steps.release-test-remote.outcome == 'success' }}
         run: just release-bundle ${{ matrix.conan-preset }}
 
       - id: release-verify-bundle
@@ -386,6 +392,7 @@ jobs:
             daemon/build/linux-musl-aarch64-release/tests/taz_test_grandchild
             daemon/build/linux-musl-aarch64-release/tests/taz_test_treeparent
             daemon/build/linux-musl-aarch64-release/tests/taz_test_exiter
+            daemon/build/linux-musl-aarch64-release/tests/taz_test_echo
             daemon/build/linux-musl-aarch64-release/tests/taz_test_format
           if-no-files-found: error
 
@@ -453,7 +460,7 @@ jobs:
         run: |
           d=daemon/build/linux-musl-aarch64-release/tests
           for exe in taz_tests taz_test_sleeper taz_test_grandchild taz_test_treeparent \
-            taz_test_exiter taz_test_format; do
+            taz_test_exiter taz_test_echo taz_test_format; do
             test -f "$d/$exe" || { echo "missing $exe in artifact"; exit 1; }
             chmod +x "$d/$exe"
           done
@@ -650,9 +657,15 @@ jobs:
             out/libuv-test/forced/results.json
           if-no-files-found: ignore
 
+      # The same host, so this guards the Windows expectations of the remote
+      # suite, not the separation between client and target.
+      - id: release-test-remote
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' && contains(matrix.checks, 'release') }}
+        run: just test-remote-local daemon/build/windows-release/tazd.exe
+
       # Only a binary that passed every check above is published.
       - id: release-bundle
-        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-test-py-system.outcome == 'success' && steps.release-verify.outcome == 'success' && steps.release-verify-imports.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.release-test-c.outcome == 'success' && steps.release-test-py.outcome == 'success' && steps.release-test-py-system.outcome == 'success' && steps.release-verify.outcome == 'success' && steps.release-verify-imports.outcome == 'success' && steps.release-test-remote.outcome == 'success' }}
         run: just release-bundle windows-release
 
       - id: release-verify-bundle
@@ -807,6 +820,7 @@ jobs:
             daemon/build/${{ matrix.preset }}/tests/taz_test_grandchild.exe
             daemon/build/${{ matrix.preset }}/tests/taz_test_treeparent.exe
             daemon/build/${{ matrix.preset }}/tests/taz_test_exiter.exe
+            daemon/build/${{ matrix.preset }}/tests/taz_test_echo.exe
             daemon/build/${{ matrix.preset }}/tests/taz_test_format.exe
             daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a.exe
             daemon/build/${{ matrix.preset }}/libuv-test/legacy/build/uv_run_tests_a_no_ext

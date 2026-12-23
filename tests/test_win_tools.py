@@ -210,6 +210,7 @@ def test_put_build_tree_creates_each_directory_then_scps_its_files(
                 "taz_test_grandchild",
                 "taz_test_treeparent",
                 "taz_test_exiter",
+                "taz_test_echo",
                 "taz_test_format",
             )
         ],
