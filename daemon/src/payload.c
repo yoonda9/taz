@@ -11,14 +11,33 @@
 #include "taz/version.h"
 
 #if defined(_WIN32) || defined(_WIN64)
-#define TAZ_PLATFORM_STR "windows/amd64"
+#define TAZ_PLATFORM_OS "windows"
 #elif defined(__linux__)
-#define TAZ_PLATFORM_STR "linux/amd64"
+#define TAZ_PLATFORM_OS "linux"
 #elif defined(__APPLE__)
-#define TAZ_PLATFORM_STR "darwin/amd64"
+#define TAZ_PLATFORM_OS "darwin"
 #else
-#define TAZ_PLATFORM_STR "unknown"
+#define TAZ_PLATFORM_OS "unknown"
 #endif
+
+/* MSVC's ARM64EC defines _M_X64 and _M_ARM64EC, not _M_ARM64, so such a build
+ * reports amd64: the x64 ABI it presents. */
+#if defined(_M_ARM64) || defined(__aarch64__)
+#define TAZ_PLATFORM_ARCH "arm64"
+#elif defined(_M_X64) || defined(__x86_64__)
+#define TAZ_PLATFORM_ARCH "amd64"
+#elif defined(_M_IX86) || defined(__i386__)
+#define TAZ_PLATFORM_ARCH "386"
+#else
+#define TAZ_PLATFORM_ARCH "unknown"
+#endif
+
+#define TAZ_PLATFORM_STR TAZ_PLATFORM_OS "/" TAZ_PLATFORM_ARCH
+
+const char *taz_payload_platform(void)
+{
+    return TAZ_PLATFORM_STR;
+}
 
 size_t taz_payload_capability(uint8_t *buf, size_t bufsize)
 {
@@ -82,7 +101,8 @@ size_t taz_payload_version_response(uint8_t *buf, size_t bufsize)
     taz_v1_VersionResponse msg = taz_v1_VersionResponse_init_zero;
     (void)strncpy(msg.version, taz_build_version(), sizeof(msg.version) - 1U);
     (void)strncpy(msg.build, taz_build_id(), sizeof(msg.build) - 1U);
-    (void)strncpy(msg.platform, TAZ_PLATFORM_STR, sizeof(msg.platform) - 1U);
+    (void)strncpy(msg.platform, taz_payload_platform(),
+                  sizeof(msg.platform) - 1U);
 
     pb_ostream_t stream = pb_ostream_from_buffer(buf, bufsize);
     if (!pb_encode(&stream, taz_v1_VersionResponse_fields, &msg))

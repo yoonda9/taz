@@ -17,6 +17,9 @@ extern "C"
      * Returns bytes written; 0 on encode failure. */
     size_t taz_payload_version_response(uint8_t *buf, size_t bufsize);
 
+    /* "<os>/<arch>" of this build, the VERSION reply's `platform`. */
+    const char *taz_payload_platform(void);
+
 #ifdef __cplusplus
 }
 #endif

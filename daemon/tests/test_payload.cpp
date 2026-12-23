@@ -2,6 +2,7 @@
 
 #include <cstring>
 #include <set>
+#include <string>
 
 #include <gtest/gtest.h>
 #include <pb_decode.h>
@@ -150,7 +151,33 @@ TEST(Payload, VersionResponseRoundTrip)
 
     EXPECT_STREQ(rsp.version, taz_build_version());
     EXPECT_STREQ(rsp.build, taz_build_id());
-    EXPECT_GT(std::strlen(rsp.platform), 0U);
+    EXPECT_STREQ(rsp.platform, taz_payload_platform());
+}
+
+// The expected string is built from the same macro families the daemon uses.
+TEST(Payload, PlatformNamesTheBuildArch)
+{
+#if defined(_WIN32) || defined(_WIN64)
+    const char *os = "windows";
+#elif defined(__linux__)
+    const char *os = "linux";
+#elif defined(__APPLE__)
+    const char *os = "darwin";
+#else
+    const char *os = "unknown";
+#endif
+#if defined(_M_ARM64) || defined(__aarch64__)
+    const char *arch = "arm64";
+#elif defined(_M_X64) || defined(__x86_64__)
+    const char *arch = "amd64";
+#elif defined(_M_IX86) || defined(__i386__)
+    const char *arch = "386";
+#else
+    const char *arch = "unknown";
+#endif
+    const std::string expected = std::string(os) + "/" + arch;
+    EXPECT_EQ(std::string(taz_payload_platform()), expected);
+    EXPECT_EQ(expected.find("unknown"), std::string::npos);
 }
 
 // ---------------------------------------------------------------------------

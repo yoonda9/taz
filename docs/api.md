@@ -91,11 +91,11 @@ Returns the daemon's version, build info, and platform.
 
 **Response:**
 
-| Field      | Type   | Description                                |
-| ---------- | ------ | ------------------------------------------ |
-| `version`  | string | Semantic version (e.g. `"0.1.0"`)          |
-| `build`    | string | Build identifier or commit hash            |
-| `platform` | string | OS and architecture (e.g. `"linux/amd64"`) |
+| Field      | Type   | Description                                                                                                                                                                                              |
+| ---------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`  | string | Semantic version (e.g. `"0.1.0"`)                                                                                                                                                                        |
+| `build`    | string | Build identifier or commit hash                                                                                                                                                                          |
+| `platform` | string | OS and architecture, `<os>/<arch>`: `windows/386`, `windows/amd64`, `linux/386`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` (`unknown` for an arch or OS the build does not recognise) |
 
 ### 1.3 Capabilities
 

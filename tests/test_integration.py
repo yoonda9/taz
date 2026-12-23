@@ -17,7 +17,7 @@ import time
 from collections.abc import Callable, Generator, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import google_crc32c
 import psutil
@@ -329,6 +329,24 @@ class TestPing:
         taz_client.ping()
 
 
+def _binary_arch(path: Path) -> str:
+    """The platform arch name for an ELF or PE file, read from its header."""
+    head = path.read_bytes()[:4096]
+    if head[:4] == b"\x7fELF":
+        order: Literal["little", "big"] = "little" if head[5] == 1 else "big"
+        machine = int.from_bytes(head[18:20], order)
+        elf = {3: "386", 62: "amd64", 183: "arm64"}
+        assert machine in elf, f"unexpected ELF e_machine {machine}"
+        return elf[machine]
+    assert head[:2] == b"MZ", f"{path} is neither ELF nor PE"
+    pe_off = int.from_bytes(head[0x3C:0x40], "little")
+    assert head[pe_off : pe_off + 4] == b"PE\0\0"
+    machine = int.from_bytes(head[pe_off + 4 : pe_off + 6], "little")
+    pe = {0x14C: "386", 0x8664: "amd64", 0xAA64: "arm64"}
+    assert machine in pe, f"unexpected PE Machine {machine:#x}"
+    return pe[machine]
+
+
 class TestVersion:
     @pytest.mark.valgrind
     def test_version_matches_project_version(self, taz_client: TazClient) -> None:
@@ -338,6 +356,15 @@ class TestVersion:
         assert info.version == _project_version()
         assert info.build
         assert info.platform
+
+    def test_platform_names_the_binary_arch(
+        self, taz_client: TazClient, daemon_binary: Path
+    ) -> None:
+        # The reply is compared with the arch the binary's own header says,
+        # so a build that reports another arch's name fails in every lane.
+        os_name, _, arch = taz_client.version().platform.partition("/")
+        assert os_name == ("windows" if sys.platform == "win32" else "linux")
+        assert arch == _binary_arch(daemon_binary)
 
 
 class TestCapabilities:
