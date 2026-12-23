@@ -23,7 +23,7 @@ daemon binary `tazd`; the Python package installs the `taz` client CLI.
 
 | Directory | Contents                                                              |
 | --------- | --------------------------------------------------------------------- |
-| `docs/`   | Requirements, wire protocol, and API specification                    |
+| `docs/`   | Requirements, wire protocol, API, supported targets, remote testing   |
 | `rpc/`    | Protocol Buffers schemas (the contract) and nanopb size limits        |
 | `daemon/` | Reference daemon in C (libuv + nanopb), CMake + Conan build           |
 | `c3/`     | Reference client in Python (`import taz`, PyPI `test-agent-zero`)     |
@@ -32,7 +32,9 @@ daemon binary `tazd`; the Python package installs the `taz` client CLI.
 
 The specification starts at [`docs/index.md`](docs/index.md):
 [requirements](docs/requirements.md), [wire protocol](docs/protocol.md), and
-[API](docs/api.md).
+[API](docs/api.md). [Supported targets](docs/targets.md) lists what each
+release artifact runs on, and [remote testing](docs/remote-testing.md) covers
+running the tests against a daemon on another machine.
 
 ## Getting started
 

@@ -7720,3 +7720,130 @@ def test_justfile_remote_recipes_exist() -> None:
     assert re.search(
         r"^test-remote-container preset=release \*args: \(build", text, re.M
     )
+
+
+# --- docs-check --------------------------------------------------------------
+
+
+def _real_targets() -> str:
+    text: str = (dev.ROOT / dev.TARGETS_DOC).read_text(encoding="utf-8")
+    return text
+
+
+def _ci_artifacts() -> set[str]:
+    workflow = yaml.safe_load(
+        (dev.ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    names: set[str] = dev.ci_release_artifacts(workflow)
+    return names
+
+
+def _check_targets(text: str) -> list[str]:
+    errors: list[str] = dev.check_targets_doc(
+        text, dev.RELEASE_ARTIFACTS, _ci_artifacts()
+    )
+    return errors
+
+
+def test_ci_release_artifacts_are_the_release_table() -> None:
+    assert _ci_artifacts() == set(dev.RELEASE_ARTIFACTS.values())
+
+
+def test_docs_check_passes_on_the_real_tree(capsys: pytest.CaptureFixture[str]) -> None:
+    dev.cmd_docs_check()
+    assert "pass" in capsys.readouterr().out
+
+
+def test_docs_check_flags_a_missing_artifact_row() -> None:
+    lines = [
+        ln
+        for ln in _real_targets().splitlines()
+        if not ln.startswith("| `taz-linux-i686`")
+    ]
+    errors = _check_targets("\n".join(lines))
+    assert any("no row for taz-linux-i686" in e for e in errors)
+
+
+def test_docs_check_flags_an_extra_artifact_row() -> None:
+    text = _real_targets()
+    row = next(ln for ln in text.splitlines() if ln.startswith("| `taz-linux-i686`"))
+    text = text.replace(
+        row, row + "\n" + row.replace("taz-linux-i686", "taz-linux-riscv")
+    )
+    errors = _check_targets(text)
+    assert any("taz-linux-riscv is no release artifact" in e for e in errors)
+    assert any("row taz-linux-riscv is no artifact" in e for e in errors)
+
+
+def test_docs_check_flags_a_wrong_stamp() -> None:
+    row = next(
+        ln
+        for ln in _real_targets().splitlines()
+        if ln.startswith("| `taz-windows-x86`")
+    )
+    errors = _check_targets(_real_targets().replace(row, row.replace("5.0", "5.1")))
+    assert any(
+        "taz-windows-x86 has PE stamp 5.0, the table says 5.1" in e for e in errors
+    )
+
+
+def test_docs_check_flags_a_wrong_floor_label() -> None:
+    errors = _check_targets(
+        _real_targets().replace("YY-Thunks 6.0.6000", "YY-Thunks 6.1.7601")
+    )
+    assert any("taz-windows-x64 import floors" in e for e in errors)
+
+
+def test_docs_check_flags_a_matrix_column_that_is_no_artifact() -> None:
+    text = _real_targets()
+    header = next(ln for ln in text.splitlines() if ln.startswith("| OS "))
+    errors = _check_targets(
+        text.replace(header, header.replace("`taz-linux-x64`", "`taz-linux-x65`"))
+    )
+    assert any("matrix has no column for taz-linux-x64" in e for e in errors)
+    assert any("matrix column taz-linux-x65 is no artifact" in e for e in errors)
+
+
+def test_docs_check_flags_a_missing_marker() -> None:
+    errors = _check_targets(_real_targets().replace(dev.DOCS_MATRIX_MARKER, ""))
+    assert any("no <!-- docs-check:matrix -->" in e for e in errors)
+
+
+def test_docs_check_flags_a_ci_upload_the_build_tables_lack() -> None:
+    errors: list[str] = dev.check_targets_doc(
+        _real_targets(), dev.RELEASE_ARTIFACTS, _ci_artifacts() | {"taz-linux-riscv"}
+    )
+    assert any("ci.yml" in e for e in errors)
+
+
+@pytest.mark.parametrize(
+    ("heading", "slug"),
+    [
+        ("2. Two words `x`", "2-two-words-x"),
+        ("COMMAND_EXEC", "command_exec"),
+        ("`taz_test_echo` helper", "taz_test_echo-helper"),
+        ("_Emphasis_ and **bold**", "emphasis-and-bold"),
+        ("`__init__` runs", "__init__-runs"),
+        ("caf\u00e9_bar", "caf\u00e9_bar"),
+    ],
+)
+def test_github_slug_keeps_underscores_inside_words(heading: str, slug: str) -> None:
+    assert dev.github_slug(heading) == slug
+
+
+def test_docs_check_links(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("# Top\n\n## 2. Two words `x`\n")
+    readme = tmp_path / "README.md"
+    readme.write_text(
+        "[ok](docs/a.md) [anchor](docs/a.md#2-two-words-x) [web](https://x.test/y)\n"
+        "[bad file](docs/missing.md)\n"
+        "[bad anchor](docs/a.md#nope)\n"
+        "`[in code](nowhere.md)`\n"
+        "```\n[fenced](nowhere.md)\n```\n"
+    )
+    errors = dev.check_doc_links(tmp_path, [readme])
+    assert errors == [
+        "README.md:2: link 'docs/missing.md': no such file",
+        "README.md:3: link 'docs/a.md#nope': a.md has no heading #nope",
+    ]

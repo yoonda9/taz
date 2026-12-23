@@ -74,6 +74,9 @@ Subcommands:
                          and on Linux a FROM-scratch docker smoke run)
     notices-check        fail unless THIRD_PARTY_NOTICES carries the pinned
                          llvm-mingw's runtime notice verbatim
+    docs-check           fail unless docs/targets.md matches the release
+                         artifacts, stamps and import floors, and every
+                         relative link in README.md and docs/*.md resolves
     release-bundle PRESET   copy a release preset's binary, sha256 file,
                          LICENSE and THIRD_PARTY_NOTICES into out/release/
     verify-release-bundle PRESET   check an already-bundled release artifact's
@@ -114,7 +117,7 @@ from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from functools import partial
 from pathlib import Path, PurePath, PureWindowsPath
-from typing import IO, NamedTuple, NoReturn, TextIO
+from typing import IO, Any, NamedTuple, NoReturn, TextIO
 
 import psutil
 import yaml
@@ -6024,6 +6027,257 @@ def cmd_notices_check() -> None:
 
 
 # ---------------------------------------------------------------------------
+# docs-check: the support pages say what the build tables say
+# ---------------------------------------------------------------------------
+TARGETS_DOC = Path("docs") / "targets.md"
+DOCS_ARTIFACTS_MARKER = "<!-- docs-check:artifacts -->"
+DOCS_MATRIX_MARKER = "<!-- docs-check:matrix -->"
+# Uploads that are not release artifacts end in one of these.
+NON_RELEASE_UPLOAD_SUFFIXES = ("-debug", "-tests", "-build", "-staging", "-logs")
+ARTIFACT_NAME_RE = re.compile(r"\btaz-(?:linux|windows)-[a-z0-9]+(?:-[a-z0-9]+)*\b")
+ARTIFACT_TABLE_HEADER = [
+    "Artifact",
+    "Preset",
+    "Toolchain",
+    "Arch",
+    "Floor",
+    "PE stamp",
+    "Import floors",
+]
+
+
+def ci_release_artifacts(workflow: dict[str, Any]) -> set[str]:
+    """The release artifact names ci.yml uploads: every upload-artifact name,
+    `${{ matrix.KEY }}` expanded over the job's matrix entries, minus the
+    debug, build, staging, test-set and log uploads."""
+    names: set[str] = set()
+    for job in (workflow.get("jobs") or {}).values():
+        matrix = (job.get("strategy") or {}).get("matrix") or {}
+        entries = matrix.get("include") or [{}]
+        for step in job.get("steps", []):
+            if not str(step.get("uses", "")).startswith("actions/upload-artifact@"):
+                continue
+            template = str((step.get("with") or {}).get("name", ""))
+            for entry in entries:
+
+                def expand(match: re.Match[str], entry: dict[str, Any] = entry) -> str:
+                    return str(entry.get(match.group(1), match.group(0)))
+
+                name = re.sub(r"\$\{\{\s*matrix\.([\w-]+)\s*\}\}", expand, template)
+                if ARTIFACT_NAME_RE.fullmatch(name) and not name.endswith(
+                    NON_RELEASE_UPLOAD_SUFFIXES
+                ):
+                    names.add(name)
+    return names
+
+
+def github_slug(heading: str) -> str:
+    """The anchor GitHub gives a heading."""
+    parts = re.split(r"(`[^`]*`)", heading.strip().lower())
+    for i, part in enumerate(parts):
+        if len(part) >= 2 and part[0] == part[-1] == "`":
+            parts[i] = part[1:-1]  # code keeps every character
+        else:
+            # Emphasis markers vanish when rendered; an underscore inside a
+            # word stays.
+            part = part.replace("*", "")
+            parts[i] = re.sub(r"(?<![^\W_])_+|_+(?![^\W_])", "", part)
+    text = "".join(parts)
+    text = re.sub(r"[^\w\- ]", "", text)
+    return text.replace(" ", "-")
+
+
+def _markdown_prose(text: str, strip_code: bool = True) -> list[tuple[int, str]]:
+    """(line number, line) of `text` outside fenced blocks, inline code removed
+    unless `strip_code` is off."""
+    lines: list[tuple[int, str]] = []
+    fenced = False
+    for number, line in enumerate(text.splitlines(), 1):
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+            continue
+        if not fenced:
+            lines.append((number, re.sub(r"`[^`]*`", "", line) if strip_code else line))
+    return lines
+
+
+def _heading_anchors(text: str) -> set[str]:
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    for _, line in _markdown_prose(text, strip_code=False):
+        match = re.match(r"#{1,6}\s+(.*?)\s*#*\s*$", line)
+        if match:
+            slug = github_slug(match.group(1))
+            count = seen.get(slug, 0)
+            seen[slug] = count + 1
+            anchors.add(slug if count == 0 else f"{slug}-{count}")
+    return anchors
+
+
+def check_doc_links(root: Path, files: Sequence[Path]) -> list[str]:
+    """Errors for every relative link in `files` that names no file, or no
+    heading of a markdown file. External links are not fetched."""
+    errors: list[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        for number, line in _markdown_prose(path.read_text(encoding="utf-8")):
+            for target in re.findall(r"\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)", line):
+                if re.match(r"[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
+                    continue
+                name, _, anchor = target.partition("#")
+                dest = path.parent / name if name else path
+                if not dest.exists():
+                    errors.append(f"{rel}:{number}: link {target!r}: no such file")
+                elif anchor and dest.suffix == ".md":
+                    anchors = _heading_anchors(dest.read_text(encoding="utf-8"))
+                    if anchor not in anchors:
+                        errors.append(
+                            f"{rel}:{number}: link {target!r}: "
+                            f"{dest.name} has no heading #{anchor}"
+                        )
+    return errors
+
+
+def _marked_table(lines: list[str], marker: str) -> tuple[int, list[list[str]]] | None:
+    """The first markdown table after `marker`: its first line number
+    (1-based) and rows (header first, separator row dropped), cells stripped."""
+    for index, line in enumerate(lines):
+        if line.strip() != marker:
+            continue
+        start = index + 1
+        while start < len(lines) and not lines[start].lstrip().startswith("|"):
+            start += 1
+        rows: list[list[str]] = []
+        row = start
+        while row < len(lines) and lines[row].lstrip().startswith("|"):
+            cells = [c.strip() for c in lines[row].strip().strip("|").split("|")]
+            if not all(re.fullmatch(r":?-+:?", c) for c in cells):
+                rows.append(cells)
+            row += 1
+        return start + 1, rows
+    return None
+
+
+def check_targets_doc(
+    text: str, artifacts: dict[str, str], ci_artifacts: set[str]
+) -> list[str]:
+    """Errors for docs/targets.md against the build's tables: `artifacts`
+    maps preset to artifact name (RELEASE_ARTIFACTS), `ci_artifacts` is what
+    ci.yml uploads. The artifact table needs a row per artifact with the PE
+    stamp and import-floor labels the build tables give; the matrix has one
+    column per artifact; no other artifact is named anywhere."""
+    where = TARGETS_DOC.as_posix()
+    errors: list[str] = []
+    lines = text.splitlines()
+    names = set(artifacts.values())
+    if names != ci_artifacts:
+        errors.append(
+            f"{where}: RELEASE_ARTIFACTS {sorted(names)} and the release "
+            f"uploads of ci.yml {sorted(ci_artifacts)} differ"
+        )
+
+    table = _marked_table(lines, DOCS_ARTIFACTS_MARKER)
+    if table is None:
+        errors.append(f"{where}: no {DOCS_ARTIFACTS_MARKER} marker")
+    else:
+        first, rows = table
+        if not rows or rows[0] != ARTIFACT_TABLE_HEADER:
+            errors.append(
+                f"{where}:{first}: artifact table header is "
+                f"{rows[0] if rows else []}, expected {ARTIFACT_TABLE_HEADER}"
+            )
+        by_name: dict[str, tuple[int, list[str]]] = {}
+        for offset, row in enumerate(rows[1:], 2):
+            at = first + offset  # the separator row sits between header and data
+            name = row[0].strip("`")
+            if name in by_name:
+                errors.append(f"{where}:{at}: {name} appears twice")
+            by_name[name] = (at, row)
+        for name in sorted(names - by_name.keys()):
+            errors.append(f"{where}:{first}: artifact table has no row for {name}")
+        for name in sorted(by_name.keys() - names):
+            errors.append(
+                f"{where}:{by_name[name][0]}: artifact table row {name} is no artifact"
+            )
+        for preset, name in artifacts.items():
+            if name not in by_name:
+                continue
+            at, row = by_name[name]
+            if len(row) != len(ARTIFACT_TABLE_HEADER):
+                errors.append(f"{where}:{at}: {name} row has {len(row)} cells")
+                continue
+            if row[1].strip("`") != preset:
+                errors.append(
+                    f"{where}:{at}: {name} is built by {preset}, "
+                    f"the table says {row[1]}"
+                )
+            if preset in IMPORT_FLOORS:
+                if preset.startswith("mingw-"):
+                    arch = "i686" if "i686" in preset else "x86_64"
+                    stamp = ".".join(MINGW_PE_STAMP[arch])
+                else:
+                    stamp = ".".join(MSVC_PE_STAMP)
+                labels = [f.label for f in IMPORT_FLOORS[preset]]
+            else:
+                stamp, labels = "n/a", ["n/a"]
+            if row[5] != stamp:
+                errors.append(
+                    f"{where}:{at}: {name} has PE stamp {stamp}, "
+                    f"the table says {row[5]}"
+                )
+            have = [c.strip() for c in re.split(r"<br\s*/?>", row[6])]
+            if have != labels:
+                errors.append(
+                    f"{where}:{at}: {name} import floors are {labels}, "
+                    f"the table says {have}"
+                )
+
+    matrix = _marked_table(lines, DOCS_MATRIX_MARKER)
+    if matrix is None:
+        errors.append(f"{where}: no {DOCS_MATRIX_MARKER} marker")
+    else:
+        first, rows = matrix
+        columns = [c.strip("`") for c in rows[0][1:]] if rows else []
+        for name in sorted(names - set(columns)):
+            errors.append(f"{where}:{first}: matrix has no column for {name}")
+        for name in columns:
+            if name not in names:
+                errors.append(f"{where}:{first}: matrix column {name} is no artifact")
+        for offset, row in enumerate(rows[1:], 2):
+            if len(row) != len(columns) + 1:
+                errors.append(
+                    f"{where}:{first + offset}: matrix row {row[0]!r} has "
+                    f"{len(row) - 1} cells for {len(columns)} artifacts"
+                )
+
+    for number, line in enumerate(lines, 1):
+        for name in ARTIFACT_NAME_RE.findall(line):
+            if name not in names:
+                errors.append(f"{where}:{number}: {name} is no release artifact")
+    return errors
+
+
+def cmd_docs_check() -> None:
+    """Fail unless docs/targets.md matches the build tables and every relative
+    link in README.md and docs/*.md resolves."""
+    workflow = yaml.safe_load(
+        (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    )
+    errors = check_targets_doc(
+        (ROOT / TARGETS_DOC).read_text(encoding="utf-8"),
+        RELEASE_ARTIFACTS,
+        ci_release_artifacts(workflow),
+    )
+    files = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md"))]
+    errors += check_doc_links(ROOT, files)
+    if errors:
+        sys.exit("error: docs-check:\n  " + "\n  ".join(errors))
+    print(
+        f"docs-check: {TARGETS_DOC.as_posix()} and the links of {len(files)} files pass"
+    )
+
+
+# ---------------------------------------------------------------------------
 # release-bundle
 # ---------------------------------------------------------------------------
 RELEASE_ARTIFACTS = {
@@ -6349,6 +6603,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     sub.add_parser("cppcheck")
     sub.add_parser("check-formats")
     sub.add_parser("notices-check")
+    sub.add_parser("docs-check")
     p = sub.add_parser("cmake-format")
     p.add_argument("--check", action="store_true")
     sub.add_parser("proto-breaking")
@@ -6471,6 +6726,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             cmd_check_formats()
         case "notices-check":
             cmd_notices_check()
+        case "docs-check":
+            cmd_docs_check()
         case "cmake-format":
             cmd_cmake_format(args.check)
         case "proto-breaking":

@@ -10,20 +10,21 @@ the wire spec and protobuf schemas (`rpc/`) are the contract; the C daemon
 
 ## Layout
 
-| Path                  | What                                                |
-| --------------------- | --------------------------------------------------- |
-| `THIRD_PARTY_NOTICES` | Licence texts shipped with the release binaries     |
-| `docs/`               | Requirements, wire protocol, API spec               |
-| `rpc/`                | Protobuf schemas (source of truth for the protocol) |
-| `daemon/`             | C daemon (libuv + nanopb), CMake + Conan build      |
-| `c3/`                 | Python client package (`import taz`)                |
-| `conftest.py`         | pytest options shared by every test directory       |
-| `tests/`              | Integration tests (daemon + client), dev-tool tests |
-| `typings/`            | Local type stubs for untyped dependencies (mypy)    |
-| `tools/dev.py`        | Cross-platform helpers behind `just` recipes        |
-| `tools/win.py`        | Disposable Windows VM on Proxmox (`just win*`)      |
-| `tools/winbuild.py`   | Rebuilds the Windows templates (`tools/winimage/`)  |
-| `justfile`            | Every developer/CI task                             |
+| Path                  | What                                                                                    |
+| --------------------- | --------------------------------------------------------------------------------------- |
+| `THIRD_PARTY_NOTICES` | Licence texts shipped with the release binaries                                         |
+| `docs/`               | Requirements, wire protocol, API spec, supported targets (`targets.md`), remote testing |
+| `rpc/`                | Protobuf schemas (source of truth for the protocol)                                     |
+| `daemon/`             | C daemon (libuv + nanopb), CMake + Conan build                                          |
+| `c3/`                 | Python client package (`import taz`)                                                    |
+| `conftest.py`         | pytest options shared by every test directory                                           |
+| `tests/`              | Integration tests (daemon + client), dev-tool tests                                     |
+| `tests/remote/`       | OS-native suite against a `tazd` on another machine                                     |
+| `typings/`            | Local type stubs for untyped dependencies (mypy)                                        |
+| `tools/dev.py`        | Cross-platform helpers behind `just` recipes                                            |
+| `tools/win.py`        | Disposable Windows VM on Proxmox (`just win*`)                                          |
+| `tools/winbuild.py`   | Rebuilds the Windows templates (`tools/winimage/`)                                      |
+| `justfile`            | Every developer/CI task                                                                 |
 
 ## Build & test
 
@@ -180,6 +181,24 @@ configure` starts a tree's CMake cache over when Conan's generated toolchain
 - `just lint-formats` — part of `just lint`: every printf conversion in the
   daemon must be one `daemon/tests/format_conformance.c` checks, and the
   daemon calls no Microsoft-only or other unchecked printf function
+- `just test-remote HOST:PORT --remote-tmp DIR --remote-helpers DIR` — the
+  remote suite (`tests/remote/`) against a `tazd` on another machine; not
+  collected without `--remote`. `just test-remote-local TAZD` runs it against
+  that binary on 127.0.0.1 (the Windows release CI step); `just
+test-remote-container [preset]` (Linux, docker) runs it against the preset's
+  `tazd` alone in a `FROM scratch` container (the Linux release CI steps; a
+  missing docker fails under `CI=1`). See `docs/remote-testing.md`. Never
+  start a daemon on a non-loopback address on the Linux host.
+- `just docs-check` — part of `just lint`: `docs/targets.md`'s artifact table
+  and matrix must match `RELEASE_ARTIFACTS`, the release uploads of `ci.yml`,
+  the PE stamps and `IMPORT_FLOORS`' labels, and every relative link (and
+  heading anchor) in `README.md` and `docs/*.md` must resolve. A new release
+  artifact, a stamp change or a floor-table pin bump therefore edits
+  `targets.md` too.
+- A new helper under `daemon/tests/` joins `tools/dev.py`
+  `_BUILD_TREE_TEST_EXES`, both aarch64 lists and the mingw test-set upload in
+  `ci.yml`, `tests/test_dev_tools.py` and `tests/test_win_tools.py`, and, if
+  the remote suite uploads it, `HELPERS` in `tests/remote/conftest.py`.
 - `just test-py` — pytest (extra args forwarded); `--daemon PATH` for a binary
   inside the repo, `--daemon=PATH` or `TAZ_DAEMON=PATH` for one elsewhere
 - `just test-sanitizers` — ASan+UBSan, TSan (Linux); ASan (Windows)
@@ -260,6 +279,13 @@ if all of them pass does `just release-bundle` run and its result get uploaded
 as a workflow artifact
 (`taz-linux-x64` / `taz-windows-x64`) on every push — no GitHub Release is
 created.
+Before the bundle, the Linux musl x64 and i686 release entries also run `just
+test-remote-container <preset>` (`release-test-remote`), and the Windows
+release entry `just test-remote-local daemon/build/windows-release/tazd.exe`;
+`release-bundle` waits for these steps too. The aarch64 job has none: it
+cross-builds on x86_64, where the foreign binary cannot run in a container,
+and the native arm job already runs the Python suite against it. `just lint`
+(so `docs-check`) runs in the Linux GCC and Windows MSVC jobs.
 The mingw builds are a pair per arch: `windows-legacy-build` (Linux; also
 `just notices-check`, `just verify-imports <preset>`) hands its test set,
 the legacy and the forced libuv runner, to `windows-legacy-test`

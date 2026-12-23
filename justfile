@@ -276,12 +276,17 @@ fmt-check-docs:
 
 # Run every linter, formatter check and the generated-code freshness check
 # (exactly what CI and the pre-push hook run)
-lint: fmt-check lint-c lint-formats lint-py lint-proto proto-check
+lint: fmt-check lint-c lint-formats lint-py lint-proto proto-check docs-check
 
 # clang-tidy + cppcheck over daemon/src and daemon/include
 lint-c preset=preset: (configure preset)
     {{ dev }} clang-tidy --build-dir daemon/build/{{ preset }}
     {{ dev }} cppcheck
+
+# docs/targets.md matches the release artifacts, PE stamps and import floors;
+# relative links in the README and docs/ resolve
+docs-check:
+    {{ dev }} docs-check
 
 # every printf conversion in the daemon is one the conformance test checks
 lint-formats:

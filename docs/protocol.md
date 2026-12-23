@@ -318,7 +318,7 @@ There is no client-side capability message. The connection is ready for requests
 
 Application errors are sent as `ERROR` frames with a protobuf payload containing:
 
-- **Error code** (enumerated, see [api.md §Error Codes](api.md#error-codes))
+- **Error code** (enumerated, see [api.md §Error Codes](api.md#6-error-codes))
 - **Human-readable message**
 - **Detail** (optional string with implementation-specific context)
 

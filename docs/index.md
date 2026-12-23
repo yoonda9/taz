@@ -4,7 +4,7 @@ TAZ is intended to be a well defined API such that both the daemon and client ca
 
 The TAZ reference daemon is written in C in order to be able to support _any_ test host without requiring redesigning the API or communication protocol.
 
-For detailed requirements see [Requirements](requirements.md). For the wire protocol specification see [Protocol Design](protocol.md).
+For detailed requirements see [Requirements](requirements.md). For the wire protocol specification see [Protocol Design](protocol.md). For what each release artifact runs on and what has been verified, see [Supported targets](targets.md); for testing a daemon on another machine, see [Remote testing](remote-testing.md).
 
 ## Daemon Characteristics and Requirements
 
