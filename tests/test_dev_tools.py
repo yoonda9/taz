@@ -7231,9 +7231,9 @@ OPTIONAL HEADER VALUES
        140000000 image base (0000000140000000 to 0000000140526FFF)
             1000 section alignment
              200 file alignment
-            6.00 operating system version
+           10.00 operating system version
             0.00 image version
-            6.00 subsystem version
+           10.00 subsystem version
                0 Win32 version
           527000 size of image
              400 size of headers
@@ -7244,27 +7244,30 @@ OPTIONAL HEADER VALUES
 
 
 def test_pe_stamp_dumpbin_reads_the_os_and_subsystem_version() -> None:
-    assert dev.pe_stamp_dumpbin(_DUMPBIN_HEADERS) == ("6", "0")
+    assert dev.pe_stamp_dumpbin(_DUMPBIN_HEADERS) == ("10", "0")
     assert dev.pe_stamp_dumpbin("File Type: EXECUTABLE IMAGE\n") is None
 
 
 def test_pe_stamp_dumpbin_keeps_a_two_digit_minor() -> None:
-    text = _DUMPBIN_HEADERS.replace("6.00 operating", "5.02 operating").replace(
-        "6.00 subsystem", "5.02 subsystem"
+    text = _DUMPBIN_HEADERS.replace("10.00 operating", "5.02 operating").replace(
+        "10.00 subsystem", "5.02 subsystem"
     )
     assert dev.pe_stamp_dumpbin(text) == ("5", "2")
 
 
 def test_pe_stamp_dumpbin_refuses_differing_versions() -> None:
-    text = _DUMPBIN_HEADERS.replace("6.00 subsystem", "5.02 subsystem")
+    text = _DUMPBIN_HEADERS.replace("10.00 subsystem", "5.02 subsystem")
     with pytest.raises(SystemExit, match="differ"):
         dev.pe_stamp_dumpbin(text)
 
 
 def test_judge_msvc_stamp() -> None:
-    assert dev.judge_msvc_stamp(("6", "0")) == []
+    assert dev.judge_msvc_stamp(("10", "0")) == []
+    assert dev.judge_msvc_stamp(("6", "0")) == [
+        "OS/subsystem version is 6.0, expected 10.0"
+    ]
     assert dev.judge_msvc_stamp(("5", "2")) == [
-        "OS/subsystem version is 5.2, expected 6.0"
+        "OS/subsystem version is 5.2, expected 10.0"
     ]
     assert "not read" in dev.judge_msvc_stamp(None)[0]
 
@@ -7327,9 +7330,9 @@ def test_cmd_verify_imports_windows_release_checks_stamp_and_native_imports(
     headers = {"text": _DUMPBIN_HEADERS}
     monkeypatch.setattr(dev, "_dumpbin", lambda _b, _o: headers["text"])
     dev.cmd_verify_imports("windows-release")
-    assert "PE stamp 6.0: pass" in capsys.readouterr().out
-    headers["text"] = _DUMPBIN_HEADERS.replace("6.00", "5.02")
-    with pytest.raises(SystemExit, match=r"is 5\.2, expected 6\.0"):
+    assert "PE stamp 10.0: pass" in capsys.readouterr().out
+    headers["text"] = _DUMPBIN_HEADERS.replace("10.00", "5.02")
+    with pytest.raises(SystemExit, match=r"is 5\.2, expected 10\.0"):
         dev.cmd_verify_imports("windows-release")
     headers["text"] = _DUMPBIN_HEADERS
     monkeypatch.setattr(

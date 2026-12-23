@@ -56,6 +56,14 @@ endif()
 # Static MSVC runtime on Windows (/MT, /MTd). No-op elsewhere.
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# The MSVC toolset (Build Tools 14.50 and later) no longer targets Windows 7 to
+# 8.1, so the executables say Windows 10 / Server 2016 in their PE header
+# instead of link.exe's default 6.0. The mingw builds set their own stamps in
+# their Conan profiles.
+if(MSVC)
+    add_link_options(/SUBSYSTEM:CONSOLE,10.0)
+endif()
+
 # ---------------------------------------------------------------------------
 # Build identifier (short git hash, "unknown" outside a checkout)
 # ---------------------------------------------------------------------------

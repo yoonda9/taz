@@ -217,7 +217,7 @@ daemon/build/linux-musl-release/tazd` runs the Python suite against the
   a mingw preset it also searches the whole `tazd.exe`, ASCII and UTF-16LE, for
   the four ntdll keyed-event names, and any one fails it. Linux takes the mingw
   presets (`llvm-readobj`, default `mingw-x86_64-release`); Windows takes
-  `windows-release` (`dumpbin`), where it also checks the PE stamp is 6.0 and
+  `windows-release` (`dumpbin`), where it also checks the PE stamp is 10.0 and
   that the stock build still imports the 18 libuv functions in
   `LIBUV_NATIVE_IMPORTS` (a fallback leaking into the `legacy_fallbacks=off`
   build fails it). It prints each artifact's import count. The tables are

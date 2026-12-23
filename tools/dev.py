@@ -5566,9 +5566,9 @@ def _read_imports(preset: str) -> list[PEImport]:
     return pe_imports_dumpbin(_dumpbin(binary, "/imports"))
 
 
-# link.exe's x64 console default; raising it is a support decision, so the
-# check pins what the artifact ships today.
-MSVC_PE_STAMP = ("6", "0")
+# Windows 10 / Server 2016, the floor of the MSVC toolset; daemon/CMakeLists.txt
+# sets it with /SUBSYSTEM:CONSOLE,10.0 (link.exe's own default is 6.0).
+MSVC_PE_STAMP = ("10", "0")
 _DUMPBIN_STAMP_RE = re.compile(
     r"^\s+(\d+)\.(\d+) (operating system|subsystem) version\s*$"
 )
