@@ -5,6 +5,7 @@
 #include <pb_encode.h>
 
 #include "taz/build_info.h"
+#include "taz/dispatch.h"
 #include "taz/run_as.h"
 #include "taz/v1/common.pb.h"
 #include "taz/v1/daemon_control.pb.h"
@@ -45,44 +46,29 @@ size_t taz_payload_capability(uint8_t *buf, size_t bufsize)
     msg.protocol_major = (uint32_t)TAZ_PROTOCOL_MAJOR;
     msg.protocol_minor = (uint32_t)TAZ_PROTOCOL_MINOR;
     /* PING is answered at the frame layer (api.md §1.1) but is still an
-     * operation this daemon implements (protocol §9). */
+     * operation this daemon implements (protocol §9); the rest is what the
+     * dispatch table handles. */
     {
         pb_size_t op = 0;
+        size_t i;
         msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_PING;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_VERSION;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_CONFIGURATION_GET;
-        msg.operations[op++] =
-            (uint32_t)taz_v1_Opcode_OPCODE_CONFIGURATION_UPDATE;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_COMMAND_EXEC;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_STAT;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_CREATE;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_DELETE;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_CHMOD;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_DIR_MAKE;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_DIR_LIST;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_DIR_REMOVE;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_PUT;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_CANCEL;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_FILE_GET;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_PROCESS_LIST;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_PROCESS_KILL;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_PROCESS_INFO;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_PROCESS_MONITOR;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_LOG;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_TIMEOUT_SET;
-        /* RUN_AS is advertised only on a privileged daemon: an
-         * unprivileged one answers NOT_SUPPORTED anyway, and the client
-         * refuses locally for an unadvertised opcode before sending. */
-        if (taz_run_as_privileged())
+        /* A static assertion in dispatch.c guarantees that the table fits;
+         * the bound here lets an analyzer see it too. */
+        for (i = 0U; i < taz_dispatch_opcode_count() &&
+                     op < pb_arraysize(taz_v1_CapabilityPayload, operations);
+             ++i)
         {
-            msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_RUN_AS;
+            const uint16_t opcode = taz_dispatch_opcode_at(i);
+            /* RUN_AS is advertised only on a privileged daemon: an
+             * unprivileged one answers NOT_SUPPORTED anyway, and the client
+             * refuses locally for an unadvertised opcode before sending. */
+            if (opcode == (uint16_t)taz_v1_Opcode_OPCODE_RUN_AS &&
+                !taz_run_as_privileged())
+            {
+                continue;
+            }
+            msg.operations[op++] = (uint32_t)opcode;
         }
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_DETACH;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_TASK_STATUS;
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_TASK_CANCEL;
-        /* Advertised unconditionally, unlike RUN_AS: restarting is never
-         * privilege-gated. */
-        msg.operations[op++] = (uint32_t)taz_v1_Opcode_OPCODE_RESTART;
         msg.operations_count = op;
     }
     msg.compression_count = 1U;

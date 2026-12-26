@@ -215,6 +215,13 @@ extern "C"
      * unknown opcodes. */
     bool taz_dispatch_opcode_is_async(uint16_t opcode);
 
+    /* How many opcodes the dispatch table handles. */
+    size_t taz_dispatch_opcode_count(void);
+
+    /* The index-th of them, in table order; 0, which is no opcode, when index
+     * is out of range. */
+    uint16_t taz_dispatch_opcode_at(size_t index);
+
 #ifdef __cplusplus
 }
 #endif

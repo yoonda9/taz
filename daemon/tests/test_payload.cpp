@@ -3,12 +3,15 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <pb_decode.h>
 
+#include "helpers.h"
 #include "run_as_test_support.h"
 #include "taz/build_info.h"
+#include "taz/dispatch.h"
 #include "taz/error.h"
 #include "taz/frame.h"
 #include "taz/payload.h"
@@ -23,14 +26,39 @@ namespace
 // CAPABILITY round-trip
 // ---------------------------------------------------------------------------
 
-TEST(Payload, CapabilityRoundTrip)
+// The advertised operations in wire order, encoded with the privilege answer
+// forced to `privileged`.
+std::vector<uint32_t> Advertised(int privileged)
 {
     uint8_t buf[TAZ_FRAME_MAX_PAYLOAD_CAPABILITY];
     size_t n = 0;
     {
-        const ScopedPrivilege unprivileged(0);
+        const ScopedPrivilege forced(privileged);
         n = taz_payload_capability(buf, sizeof(buf));
     }
+    EXPECT_GT(n, 0U);
+
+    taz_v1_CapabilityPayload cap = taz_v1_CapabilityPayload_init_zero;
+    pb_istream_t stream = pb_istream_from_buffer(buf, n);
+    EXPECT_TRUE(pb_decode(&stream, taz_v1_CapabilityPayload_fields, &cap));
+    return {cap.operations, cap.operations + cap.operations_count};
+}
+
+std::vector<uint32_t> TableOpcodes()
+{
+    std::vector<uint32_t> opcodes;
+    opcodes.reserve(taz_dispatch_opcode_count());
+    for (size_t i = 0; i < taz_dispatch_opcode_count(); ++i)
+    {
+        opcodes.push_back(taz_dispatch_opcode_at(i));
+    }
+    return opcodes;
+}
+
+TEST(Payload, CapabilityRoundTrip)
+{
+    uint8_t buf[TAZ_FRAME_MAX_PAYLOAD_CAPABILITY];
+    const size_t n = taz_payload_capability(buf, sizeof(buf));
     ASSERT_GT(n, 0U);
     EXPECT_LE(n, static_cast<size_t>(TAZ_FRAME_MAX_PAYLOAD_CAPABILITY));
 
@@ -40,91 +68,60 @@ TEST(Payload, CapabilityRoundTrip)
 
     EXPECT_EQ(cap.protocol_major, 1U);
     EXPECT_EQ(cap.protocol_minor, 0U);
-    ASSERT_EQ(cap.operations_count, 25U);
-
-    // Collect operations into a set for order-independent verification.
-    const std::set<uint32_t> ops(cap.operations,
-                                 cap.operations + cap.operations_count);
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PING)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_VERSION)));
-    EXPECT_TRUE(ops.count(
-        static_cast<uint32_t>(taz_v1_Opcode_OPCODE_CONFIGURATION_GET)));
-    EXPECT_TRUE(ops.count(
-        static_cast<uint32_t>(taz_v1_Opcode_OPCODE_CONFIGURATION_UPDATE)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_COMMAND_EXEC)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_STAT)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_CREATE)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_DELETE)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_CHMOD)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_DIR_MAKE)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_DIR_LIST)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_DIR_REMOVE)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_PUT)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_CANCEL)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_FILE_GET)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PROCESS_LIST)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PROCESS_KILL)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PROCESS_INFO)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PROCESS_MONITOR)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_LOG)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_TIMEOUT_SET)));
-    // RUN_AS is advertised only on a privileged daemon (forced off above,
-    // so this holds even when the suite runs as root).
-    EXPECT_FALSE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RUN_AS)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_DETACH)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_TASK_STATUS)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_TASK_CANCEL)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RESTART)));
-
     ASSERT_GE(cap.compression_count, 1U);
     EXPECT_STREQ(cap.compression[0], "NONE");
 }
 
+TEST(Payload, CapabilityAdvertisesTheDispatchTablePlusPing)
+{
+    for (const int privileged : {0, 1})
+    {
+        SCOPED_TRACE(privileged);
+        const auto table = TableOpcodes();
+        std::set<uint32_t> expected(table.begin(), table.end());
+        expected.insert(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PING));
+        if (privileged == 0)
+        {
+            expected.erase(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RUN_AS));
+        }
+
+        const auto ops = Advertised(privileged);
+        EXPECT_EQ(std::set<uint32_t>(ops.begin(), ops.end()), expected);
+        // A duplicate would not show in the set comparison.
+        EXPECT_EQ(ops.size(), expected.size());
+        ASSERT_FALSE(ops.empty());
+        EXPECT_EQ(ops.front(),
+                  static_cast<uint32_t>(taz_v1_Opcode_OPCODE_PING));
+    }
+}
+
 // taz_run_as_set_privileged_for_tests overrides taz_run_as_privileged() on
-// both platforms (the real Windows answer is still a constant 0 - the probe
-// that makes it real is a later step), so this row runs everywhere.
+// both platforms, so this row runs everywhere.
 TEST(Payload, CapabilityAdvertisesRunAsOnlyWhenPrivileged)
 {
-    uint8_t buf[TAZ_FRAME_MAX_PAYLOAD_CAPABILITY];
-    size_t n = 0;
+    const auto unprivileged = Advertised(0);
+    const auto privileged = Advertised(1);
+
+    std::set<uint32_t> with_run_as(unprivileged.begin(), unprivileged.end());
+    EXPECT_TRUE(
+        with_run_as.insert(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RUN_AS))
+            .second);
+    EXPECT_EQ(std::set<uint32_t>(privileged.begin(), privileged.end()),
+              with_run_as);
+}
+
+TEST(Payload, CapabilityDoesNotAdvertiseReservedOpcodes)
+{
+    for (const int privileged : {0, 1})
     {
-        const ScopedPrivilege privileged(1);
-        n = taz_payload_capability(buf, sizeof(buf));
+        const auto ops = Advertised(privileged);
+        const std::set<uint32_t> advertised(ops.begin(), ops.end());
+        for (const auto opcode : TAZ_TEST_UNIMPLEMENTED_OPCODES)
+        {
+            EXPECT_EQ(advertised.count(opcode), 0U)
+                << "opcode " << opcode << ", privileged " << privileged;
+        }
     }
-
-    ASSERT_GT(n, 0U);
-
-    taz_v1_CapabilityPayload cap = taz_v1_CapabilityPayload_init_zero;
-    pb_istream_t stream = pb_istream_from_buffer(buf, n);
-    ASSERT_TRUE(pb_decode(&stream, taz_v1_CapabilityPayload_fields, &cap));
-
-    ASSERT_EQ(cap.operations_count, 26U);
-    const std::set<uint32_t> ops(cap.operations,
-                                 cap.operations + cap.operations_count);
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RUN_AS)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_DETACH)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_TASK_STATUS)));
-    EXPECT_TRUE(
-        ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_TASK_CANCEL)));
-    EXPECT_TRUE(ops.count(static_cast<uint32_t>(taz_v1_Opcode_OPCODE_RESTART)));
 }
 
 TEST(Payload, CapabilityFitsInFrameLimit)

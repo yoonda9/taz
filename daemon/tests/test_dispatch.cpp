@@ -1,8 +1,10 @@
 // Tests for dispatch module: opcode routing, error responses.
 
+#include <cstdint>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -303,6 +305,60 @@ TEST(Dispatch, UnknownOpcodeProducesNotSupported)
     EXPECT_EQ(err.code, taz_v1_ErrorCode_ERROR_CODE_NOT_SUPPORTED);
 
     EXPECT_EQ(d.active_count, 0U);
+}
+
+// ---------------------------------------------------------------------------
+// The opcode iterator over the dispatch table
+// ---------------------------------------------------------------------------
+
+TEST(Dispatch, OpcodeIteratorWalksTheTable)
+{
+    const size_t count = taz_dispatch_opcode_count();
+    ASSERT_GT(count, 0U);
+
+    std::set<uint16_t> seen;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const uint16_t opcode = taz_dispatch_opcode_at(i);
+        EXPECT_NE(opcode, 0U) << "index " << i;
+        EXPECT_TRUE(seen.insert(opcode).second) << "duplicate " << opcode;
+    }
+
+    // PING is answered at the frame layer, not by the table.
+    EXPECT_EQ(seen.count(static_cast<uint16_t>(taz_v1_Opcode_OPCODE_PING)), 0U);
+    EXPECT_EQ(seen.count(static_cast<uint16_t>(taz_v1_Opcode_OPCODE_VERSION)),
+              1U);
+    EXPECT_EQ(seen.count(static_cast<uint16_t>(taz_v1_Opcode_OPCODE_RESTART)),
+              1U);
+
+    EXPECT_EQ(taz_dispatch_opcode_at(count), 0U);
+    EXPECT_EQ(taz_dispatch_opcode_at(SIZE_MAX), 0U);
+}
+
+TEST(Dispatch, ReservedOpcodesAreNotInTheTable)
+{
+    for (const uint16_t opcode : TAZ_TEST_UNIMPLEMENTED_OPCODES)
+    {
+        SCOPED_TRACE(opcode);
+        for (size_t i = 0; i < taz_dispatch_opcode_count(); ++i)
+        {
+            EXPECT_NE(taz_dispatch_opcode_at(i), opcode);
+        }
+
+        // Safe to send with an empty payload: no handler exists for it.
+        taz_dispatch_t d;
+        taz_dispatch_init(&d);
+        WriteCtx wctx;
+        const taz_frame_header_t h = MakeHeader(
+            static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_REQUEST), opcode,
+            5U);
+        taz_dispatch_frame(&d, &h, nullptr, TAZ_FRAME_OK, capture_write, &wctx);
+
+        ASSERT_EQ(wctx.frames.size(), 1U);
+        taz_v1_ErrorInfo err = taz_v1_ErrorInfo_init_zero;
+        ASSERT_TRUE(DecodeErrorInfo(wctx.frames[0], &err));
+        EXPECT_EQ(err.code, taz_v1_ErrorCode_ERROR_CODE_NOT_SUPPORTED);
+    }
 }
 
 // ---------------------------------------------------------------------------

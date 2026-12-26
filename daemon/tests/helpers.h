@@ -12,4 +12,10 @@
 // Allocates, so a test that forks must call it before the fork.
 const char *taz_test_helper(const char *name);
 
+// Opcode values that no handler implements: the reserved ones of common.proto
+// (UPDATE, SHELL_OPEN, SHELL_INPUT, SHELL_CLOSE, PIPELINE) and two unassigned
+// ones. None may be dispatched or advertised.
+constexpr unsigned short TAZ_TEST_UNIMPLEMENTED_OPCODES[] = {
+    0x0006U, 0x0011U, 0x0012U, 0x0013U, 0x0050U, 0x0007U, 0xFFFFU};
+
 #endif // TAZ_TESTS_HELPERS_H

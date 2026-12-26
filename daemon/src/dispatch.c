@@ -20,6 +20,7 @@
 #include "taz/error.h"
 #include "taz/log.h"
 #include "taz/v1/common.pb.h"
+#include "taz/v1/daemon_control.pb.h"
 
 /* Max payload in an outgoing frame from the dispatch layer.  The dispatcher
  * sends only PONG (0 bytes), ERROR (<=4096 bytes) and small RESPONSE frames
@@ -377,6 +378,13 @@ static const opcode_entry_t OPCODE_TABLE[] = {
 
 #define OPCODE_TABLE_SIZE (sizeof(OPCODE_TABLE) / sizeof(OPCODE_TABLE[0]))
 
+/* CAPABILITY advertises every table entry, plus PING. */
+_Static_assert(OPCODE_TABLE_SIZE + 1U <=
+                   pb_arraysize(taz_v1_CapabilityPayload, operations),
+               "the dispatch table plus PING no longer fits "
+               "CapabilityPayload.operations: raise max_count in "
+               "daemon_control.options");
+
 static const opcode_entry_t *lookup_opcode(uint16_t opcode)
 {
     size_t i;
@@ -510,4 +518,14 @@ bool taz_dispatch_opcode_is_async(uint16_t opcode)
         return false;
     }
     return entry->is_async;
+}
+
+size_t taz_dispatch_opcode_count(void)
+{
+    return OPCODE_TABLE_SIZE;
+}
+
+uint16_t taz_dispatch_opcode_at(size_t index)
+{
+    return index < OPCODE_TABLE_SIZE ? OPCODE_TABLE[index].opcode : 0U;
 }
