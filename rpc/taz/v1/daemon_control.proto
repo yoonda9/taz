@@ -9,10 +9,30 @@ import "taz/v1/common.proto";
 // VERSION (0x0002)
 message VersionRequest {}
 
+// The host and the daemon's build (docs/api.md §1.3).
+message HostInfo {
+  // "windows", "linux", "darwin" or "unknown".
+  string os_family = 1;
+  // The host's OS version, e.g. "10.0.26100" or "6.8.0-49-generic".
+  string os_version = 2;
+  // E.g. "Service Pack 3"; empty if none.
+  string os_servicepack = 3;
+  // The hardware: "386", "amd64", "arm64" or "unknown".
+  string machine_arch = 4;
+  // This build, in the same vocabulary as machine_arch.
+  string process_arch = 5;
+  // A 32-bit daemon on 64-bit Windows.
+  bool wow64 = 6;
+  // The running daemon's OS floor, e.g. "5.0" or "10.0"; empty off Windows.
+  string min_os_floor = 7;
+}
+
 message VersionResponse {
   string version = 1;
   string build = 2;
   string platform = 3;
+  // Unset by daemons older than protocol 1.1.
+  HostInfo host_info = 4;
 }
 
 // CAPABILITY frame payload (docs/api.md §1.3). Sent by the daemon on connect
@@ -26,6 +46,8 @@ message CapabilityPayload {
   repeated UInt32Pair max_payload_sizes = 4;
   // Supported compression algorithm names in preferred order, e.g. ["NONE"].
   repeated string compression = 5;
+  // Unset by daemons older than protocol 1.1.
+  HostInfo host_info = 6;
 }
 
 // CONFIGURATION_GET (0x0003)

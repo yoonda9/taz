@@ -3,6 +3,14 @@ taz.v1.VersionResponse.version              max_size:32
 taz.v1.VersionResponse.build                max_size:64
 taz.v1.VersionResponse.platform             max_size:32
 
+taz.v1.HostInfo.os_family                   max_size:16
+# Holds a whole Linux utsname.release.
+taz.v1.HostInfo.os_version                  max_size:65
+taz.v1.HostInfo.os_servicepack              max_size:64
+taz.v1.HostInfo.machine_arch                max_size:16
+taz.v1.HostInfo.process_arch                max_size:16
+taz.v1.HostInfo.min_os_floor                max_size:16
+
 # CAPABILITY payload is capped at 1 KiB on the wire.
 taz.v1.CapabilityPayload.operations         max_count:64
 taz.v1.CapabilityPayload.max_payload_sizes  max_count:8

@@ -347,6 +347,80 @@ def _binary_arch(path: Path) -> str:
     return pe[machine]
 
 
+def _pe_os_version(path: Path) -> str:
+    """``major.minor`` of a PE image's operating-system version stamp."""
+    head = path.read_bytes()[:4096]
+    assert head[:2] == b"MZ", f"{path} is not PE"
+    pe_off = int.from_bytes(head[0x3C:0x40], "little")
+    assert head[pe_off : pe_off + 4] == b"PE\0\0"
+    # The optional header follows the 4-byte signature and 20-byte file
+    # header; the two words sit at offset 40 of both PE32 and PE32+.
+    at = pe_off + 24 + 40
+    major = int.from_bytes(head[at : at + 2], "little")
+    minor = int.from_bytes(head[at + 2 : at + 4], "little")
+    return f"{major}.{minor}"
+
+
+def _host_os_version() -> str:
+    """The host kernel's version, read without asking the daemon."""
+    if sys.platform == "win32":
+        out = subprocess.run(
+            ["cmd", "/c", "ver"],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=60,
+        ).stdout
+        m = re.search(r"(\d+\.\d+\.\d+)", out)
+        assert m is not None, f"no version in {out!r}"
+        return m.group(1)
+    return Path("/proc/sys/kernel/osrelease").read_text().rstrip("\n")
+
+
+def _host_machine_arch() -> str:
+    """The hardware arch in ``platform``'s vocabulary, from a source that a
+    32-bit or emulated interpreter does not see rewritten."""
+    if sys.platform == "win32":
+        import winreg
+
+        key = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as handle:
+            value, _ = winreg.QueryValueEx(handle, "PROCESSOR_ARCHITECTURE")
+        return {"AMD64": "amd64", "x86": "386", "ARM64": "arm64"}[value]
+    proc = Path("/proc/sys/kernel/arch")  # Linux 6.1 and later
+    machine = proc.read_text().strip() if proc.exists() else os.uname().machine
+    names = {
+        "x86_64": "amd64",
+        "i386": "386",
+        "i486": "386",
+        "i586": "386",
+        "i686": "386",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+    }
+    return names[machine]
+
+
+@pytest.mark.parametrize(
+    ("magic", "major", "minor"), [(0x10B, 5, 0), (0x20B, 10, 0)], ids=["pe32", "pe32+"]
+)
+def test_pe_os_version_reads_the_optional_header(
+    tmp_path: Path, magic: int, major: int, minor: int
+) -> None:
+    pe_off = 0x80
+    image = bytearray(512)
+    image[:2] = b"MZ"
+    image[0x3C:0x40] = pe_off.to_bytes(4, "little")
+    image[pe_off : pe_off + 4] = b"PE\0\0"
+    optional = pe_off + 24
+    image[optional : optional + 2] = magic.to_bytes(2, "little")
+    image[optional + 40 : optional + 42] = major.to_bytes(2, "little")
+    image[optional + 42 : optional + 44] = minor.to_bytes(2, "little")
+    path = tmp_path / "image.exe"
+    path.write_bytes(image)
+    assert _pe_os_version(path) == f"{major}.{minor}"
+
+
 class TestVersion:
     @pytest.mark.valgrind
     def test_version_matches_project_version(self, taz_client: TazClient) -> None:
@@ -380,6 +454,62 @@ class TestCapabilities:
     def test_capabilities_protocol_major(self, taz_client: TazClient) -> None:
         cap = taz_client.capabilities()
         assert cap.protocol_major == 1
+
+
+class TestHostInfo:
+    @pytest.mark.valgrind
+    def test_host_info_is_the_same_on_capability_and_version(
+        self, taz_client: TazClient
+    ) -> None:
+        cap = taz_client.capabilities()
+        info = taz_client.version()
+        assert cap.HasField("host_info")
+        assert info.HasField("host_info")
+        assert cap.host_info == info.host_info
+        assert cap.protocol_minor == 1
+
+    def test_process_arch_matches_the_binary_and_platform(
+        self, taz_client: TazClient, daemon_binary: Path
+    ) -> None:
+        info = taz_client.version()
+        host = info.host_info
+        assert host.process_arch == _binary_arch(daemon_binary)
+        assert f"{host.os_family}/{host.process_arch}" == info.platform
+
+    def test_os_version_and_machine_match_the_host(
+        self, taz_client: TazClient, daemon_forced_fallbacks: bool
+    ) -> None:
+        host = taz_client.version().host_info
+        # The real version even from a forced-fallbacks build.
+        assert host.os_version == _host_os_version()
+        # A forced build finds no lookup, so it asks GetSystemInfo, which
+        # describes the machine the process was built for.
+        expected = (
+            host.process_arch if daemon_forced_fallbacks else _host_machine_arch()
+        )
+        assert host.machine_arch == expected
+        if sys.platform == "win32":
+            assert host.os_servicepack == sys.getwindowsversion().service_pack
+        else:
+            assert host.os_servicepack == ""
+
+    def test_wow64_and_floor(
+        self,
+        taz_client: TazClient,
+        daemon_binary: Path,
+        daemon_forced_fallbacks: bool,
+    ) -> None:
+        host = taz_client.version().host_info
+        if sys.platform == "win32":
+            assert host.min_os_floor == _pe_os_version(daemon_binary)
+            assert host.wow64 == (
+                _binary_arch(daemon_binary) == "386"
+                and _host_machine_arch() != "386"
+                and not daemon_forced_fallbacks
+            )
+        else:
+            assert host.min_os_floor == ""
+            assert host.wow64 is False
 
 
 class TestConnectionLost:

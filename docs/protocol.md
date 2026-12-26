@@ -297,6 +297,7 @@ The `CAPABILITY` frame payload is a protobuf message containing:
 - **Supported opcodes** — list of RPC opcodes this daemon implements (e.g., `[PING, VERSION, FILE_PUT, FILE_GET, COMMAND_EXEC, …]`). Values match the `opcode` field in the frame header (§4.4).
 - **Max payload sizes** — `map<uint32, uint32>` keyed by frame `type` byte (§4.2), giving per-type overrides for the defaults in §6. Keyed by integer, not string, so `FILE_CHUNK` (which has no protobuf schema name) can appear.
 - **Compression algorithms** — ordered list of algorithms this daemon supports (e.g., `[NONE, LZ4]`). The client picks one from the list (or `NONE`) and MUST send its selection in a `CONFIGURATION_UPDATE` request under key `compression` before setting the `COMPRESSED` flag on any frame. Until a selection is made, `COMPRESSED` MUST NOT be set. Daemons that advertise only `NONE` need not implement compression at all.
+- **Host facts** — the host's OS version and architecture and the daemon's own build (`HostInfo`, [api.md §1.3](api.md#hostinfo)), added in minor 1; absent from older daemons.
 
 Future extension: if per-frame algorithm selection is ever needed, it will be carried in currently-reserved flag bits or in an extended header — not by overloading `COMPRESSED`.
 

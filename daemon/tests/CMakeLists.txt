@@ -49,6 +49,7 @@ add_executable(
     test_frame.cpp
     test_reassembly.cpp
     test_payload.cpp
+    test_host_info.cpp
     test_dispatch.cpp
     test_connection.cpp
     test_server.cpp

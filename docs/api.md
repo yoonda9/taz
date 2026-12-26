@@ -53,7 +53,7 @@ Opcodes are 16-bit unsigned integers, defined as an enum in the `.proto` schema 
 | `0x0046` | `CANCEL`               | §5.7                                 |
 | `0x0050` | `PIPELINE`             | §7.3                                 |
 
-`PING`/`PONG` and `CAPABILITY` are handled at the frame layer (`protocol.md` §4.2), not as RPCs — they do not appear in the capability `operations` list, but `PING` is assigned an opcode for symmetry in case it is ever wrapped as an RPC.
+`PING`/`PONG` and `CAPABILITY` are handled at the frame layer (`protocol.md` §4.2), not as RPCs. `PING` still has an opcode, and the capability `operations` list includes it (§1.3); `CAPABILITY` has no opcode and is not listed.
 
 ## Checksums
 
@@ -91,11 +91,12 @@ Returns the daemon's version, build info, and platform.
 
 **Response:**
 
-| Field      | Type   | Description                                                                                                                                                                                              |
-| ---------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`  | string | Semantic version (e.g. `"0.1.0"`)                                                                                                                                                                        |
-| `build`    | string | Build identifier or commit hash                                                                                                                                                                          |
-| `platform` | string | OS and architecture, `<os>/<arch>`: `windows/386`, `windows/amd64`, `linux/386`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` (`unknown` for an arch or OS the build does not recognise) |
+| Field       | Type     | Description                                                                                                                                                                                              |
+| ----------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`   | string   | Semantic version (e.g. `"0.1.0"`)                                                                                                                                                                        |
+| `build`     | string   | Build identifier or commit hash                                                                                                                                                                          |
+| `platform`  | string   | OS and architecture, `<os>/<arch>`: `windows/386`, `windows/amd64`, `linux/386`, `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` (`unknown` for an arch or OS the build does not recognise) |
+| `host_info` | HostInfo | The host and the daemon's build, see [§1.3](#hostinfo). Absent before protocol 1.1                                                                                                                       |
 
 ### 1.3 Capabilities
 
@@ -110,8 +111,33 @@ Sent by the daemon immediately on connection as a `CAPABILITY` frame (`stream_id
 | `operations`        | repeated uint32     | Opcodes this daemon implements                                                                                                                                                                        |
 | `max_payload_sizes` | map<uint32, uint32> | Per-frame-type payload maximums, keyed by the `type` byte (see `protocol.md` §4.2). Overrides the defaults in `protocol.md` §6. Omit a type to keep its default; 0 means the type carries no payload. |
 | `compression`       | repeated string     | Supported compression algorithms in preferred order (e.g. `["NONE", "LZ4"]`)                                                                                                                          |
+| `host_info`         | HostInfo            | The host and the daemon's build, see [HostInfo](#hostinfo). Absent before protocol 1.1                                                                                                                |
+
+`operations` lists every opcode the daemon dispatches, plus `PING`, which the frame layer answers. `RUN_AS` is listed only by a daemon that can switch identity (§5.1). Reserved opcodes with no implementation are not listed.
 
 The client selects a compression algorithm by sending `CONFIGURATION_UPDATE` with key `compression` set to one of the advertised names. Until then, the `COMPRESSED` flag MUST NOT be set on any frame.
+
+#### HostInfo
+
+The host the daemon runs on, and the daemon's own build. The same values appear in the `CAPABILITY` frame and in the `VERSION` response.
+
+| Field            | Type   | Description                                                                                                                                                                                                                 |
+| ---------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `os_family`      | string | `"windows"`, `"linux"`, `"darwin"` or `"unknown"`                                                                                                                                                                           |
+| `os_version`     | string | The host's OS version. Windows: `major.minor.build` as the kernel reports it (e.g. `"10.0.26100"`, `"5.1.2600"`), the real one even in a forced-fallbacks build. Elsewhere: the `uname` release (e.g. `"6.8.0-49-generic"`) |
+| `os_servicepack` | string | Windows service pack (e.g. `"Service Pack 3"`); empty if none, and off Windows                                                                                                                                              |
+| `machine_arch`   | string | The hardware, in the vocabulary of `platform`'s arch: `386`, `amd64`, `arm64` or `unknown`                                                                                                                                  |
+| `process_arch`   | string | The daemon's own build, in the same vocabulary. Always equals the arch half of `platform`                                                                                                                                   |
+| `wow64`          | bool   | The daemon runs under WOW64 (a 32-bit daemon on 64-bit Windows). It means WOW64 only: an `amd64` daemon emulated on ARM64 reports `false`, and shows up as `process_arch` differing from `machine_arch`                     |
+| `min_os_floor`   | string | The oldest Windows the running daemon is linked for, `major.minor` from its own PE header (e.g. `"5.0"`, `"10.0"`); empty off Windows                                                                                       |
+
+A fact the daemon cannot obtain is empty, except `machine_arch`, which is `unknown`. A forced-fallbacks build (a test build) asks Windows as an old system would, so on 64-bit Windows a 32-bit one reports `machine_arch` `386` and `wow64` `false`.
+
+A Windows compatibility layer applied to `tazd.exe` (compatibility mode, or `__COMPAT_LAYER` in its environment) also changes the version Windows gives the daemon: `os_version` and `os_servicepack` then name the emulated Windows. Do not run the daemon under one.
+
+The current protocol version is 1.1; 1.1 added `host_info`. A daemon older than that leaves it unset (`HasField("host_info")` is false in the Python client), and clients must accept that.
+
+`min_os_floor` is the floor of the **running** daemon. It is not a key for choosing a payload for the host: use `os_version` and `machine_arch` for that.
 
 ### 1.4 Configuration Get
 

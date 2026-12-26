@@ -2,10 +2,10 @@
 #define TAZ_WIN32_COMPAT_H
 
 /* Windows-only: the one place tazd asks which Windows it runs on and looks up
- * the functions newer than Windows XP. Looking a function up at run time keeps
- * it out of the import table, so the exe still loads where it is missing.
- * Implemented in src/platform/win32_compat.c, compiled into taz_core only on
- * Windows. */
+ * the functions newer than Windows XP (or absent from Windows 2000). Looking a
+ * function up at run time keeps it out of the import table, so the exe still
+ * loads where it is missing. Implemented in src/platform/win32_compat.c,
+ * compiled into taz_core only on Windows. */
 #ifdef _WIN32
 
 #include <stdbool.h>
@@ -27,6 +27,9 @@ extern "C"
         TAZ_WIN32_UPDATE_PROC_THREAD_ATTRIBUTE,
         TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST,
         TAZ_WIN32_GET_PROCESS_ID,
+        TAZ_WIN32_IS_WOW64_PROCESS2,
+        TAZ_WIN32_IS_WOW64_PROCESS,
+        TAZ_WIN32_GET_NATIVE_SYSTEM_INFO,
         TAZ_WIN32_PROC_COUNT
     } taz_win32_proc_id_t;
 
@@ -36,6 +39,31 @@ extern "C"
      * reports the kernel's real version (GetVersionEx/VerifyVersionInfo are
      * manifest-shimmed). An unreadable version counts as new enough. */
     bool taz_win32_at_least(DWORD major, DWORD minor);
+
+    typedef struct
+    {
+        DWORD major;
+        DWORD minor;
+        DWORD build;
+        WCHAR service_pack[128]; /* "" if none. */
+    } taz_win32_os_version_t;
+
+    /* The kernel's own version from RtlGetVersion: not the forced build's XP
+     * and not the test override, because a client choosing a payload needs the
+     * truth (under a Windows compatibility layer it is the emulated version).
+     * False if it cannot be had. */
+    bool taz_win32_os_version(taz_win32_os_version_t *out);
+
+    /* The hardware's architecture as an IMAGE_FILE_MACHINE_* value
+     * (IMAGE_FILE_MACHINE_UNKNOWN for any other), and whether this process
+     * runs under WOW64. Asks IsWow64Process2, else GetNativeSystemInfo (or
+     * GetSystemInfo) and IsWow64Process. An x64 process emulated on ARM64 is
+     * not under WOW64. */
+    void taz_win32_host_machine(WORD *native_machine, bool *wow64);
+
+    /* The OS version in the PE header of this process's executable: the oldest
+     * Windows it is linked to run on. False if the header cannot be read. */
+    bool taz_win32_image_os_version(WORD *major, WORD *minor);
 
     /* The function id names, or NULL when this Windows lacks it (or a
      * forced-fallbacks build or a test override says so). The caller casts it

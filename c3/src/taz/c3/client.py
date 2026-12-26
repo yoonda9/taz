@@ -186,7 +186,12 @@ class TazClient:
     def version(
         self, keepalive: Keepalive | None = None
     ) -> daemon_control_pb2.VersionResponse:
-        """Return the daemon's version information."""
+        """Return the daemon's version information.
+
+        ``host_info`` (OS version, hardware and process architecture, the
+        daemon's own OS floor) is unset on a daemon older than protocol 1.1:
+        check ``HasField("host_info")``.
+        """
         req = daemon_control_pb2.VersionRequest()
         return self._call(
             common_pb2.OPCODE_VERSION,
@@ -196,7 +201,12 @@ class TazClient:
         )
 
     def capabilities(self) -> daemon_control_pb2.CapabilityPayload:
-        """Return the CAPABILITY payload received during the handshake."""
+        """Return the CAPABILITY payload received during the handshake.
+
+        ``host_info`` (OS version, hardware and process architecture, the
+        daemon's own OS floor) is unset on a daemon older than protocol 1.1:
+        check ``HasField("host_info")``.
+        """
         return self._conn.capabilities
 
     def config_get(

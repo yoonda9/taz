@@ -9,7 +9,7 @@ extern "C"
 {
 #endif
 
-    /* Encode a CAPABILITY frame payload (protocol 1.0, VERSION advertised).
+    /* Encode a CAPABILITY frame payload (the handshake payload).
      * Returns bytes written; 0 on encode failure. */
     size_t taz_payload_capability(uint8_t *buf, size_t bufsize);
 

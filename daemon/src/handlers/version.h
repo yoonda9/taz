@@ -6,6 +6,8 @@
 #include "taz/dispatch.h"
 #include "taz/frame.h"
 
+#define VERSION_PAYLOAD_BUFSZ 512U
+
 #ifdef __cplusplus
 extern "C"
 {

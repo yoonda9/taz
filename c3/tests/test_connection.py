@@ -23,11 +23,13 @@ def _capability_bytes(
     protocol_minor: int = 0,
     operations: list[int] | None = None,
     max_payload_sizes: dict[int, int] | None = None,
+    host_info: daemon_control_pb2.HostInfo | None = None,
 ) -> bytes:
     cap = daemon_control_pb2.CapabilityPayload(
         protocol_major=protocol_major,
         protocol_minor=protocol_minor,
         operations=operations or [],
+        host_info=host_info,
     )
     if max_payload_sizes:
         for key, value in max_payload_sizes.items():
@@ -118,6 +120,19 @@ class TestCapabilityParsed:
         conn = Connection()
         _connect(conn, _capability_bytes(protocol_minor=7))
         assert conn.capabilities.protocol_minor == 7
+
+    def test_daemon_without_host_info_connects(self) -> None:
+        conn = Connection()
+        _connect(conn, _capability_bytes(protocol_minor=0))
+        assert not conn.closed
+        assert not conn.capabilities.HasField("host_info")
+
+    def test_host_info_is_exposed(self) -> None:
+        host = daemon_control_pb2.HostInfo(os_family="linux", machine_arch="amd64")
+        conn = Connection()
+        _connect(conn, _capability_bytes(protocol_minor=1, host_info=host))
+        assert conn.capabilities.HasField("host_info")
+        assert conn.capabilities.host_info == host
 
     def test_default_limits_intact_without_override(self) -> None:
         conn = Connection()

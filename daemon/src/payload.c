@@ -5,35 +5,15 @@
 #include <pb_encode.h>
 
 #include "taz/build_info.h"
+#include "taz/build_target.h"
 #include "taz/dispatch.h"
+#include "taz/host_info.h"
 #include "taz/run_as.h"
 #include "taz/v1/common.pb.h"
 #include "taz/v1/daemon_control.pb.h"
 #include "taz/version.h"
 
-#if defined(_WIN32) || defined(_WIN64)
-#define TAZ_PLATFORM_OS "windows"
-#elif defined(__linux__)
-#define TAZ_PLATFORM_OS "linux"
-#elif defined(__APPLE__)
-#define TAZ_PLATFORM_OS "darwin"
-#else
-#define TAZ_PLATFORM_OS "unknown"
-#endif
-
-/* MSVC's ARM64EC defines _M_X64 and _M_ARM64EC, not _M_ARM64, so such a build
- * reports amd64: the x64 ABI it presents. */
-#if defined(_M_ARM64) || defined(__aarch64__)
-#define TAZ_PLATFORM_ARCH "arm64"
-#elif defined(_M_X64) || defined(__x86_64__)
-#define TAZ_PLATFORM_ARCH "amd64"
-#elif defined(_M_IX86) || defined(__i386__)
-#define TAZ_PLATFORM_ARCH "386"
-#else
-#define TAZ_PLATFORM_ARCH "unknown"
-#endif
-
-#define TAZ_PLATFORM_STR TAZ_PLATFORM_OS "/" TAZ_PLATFORM_ARCH
+#define TAZ_PLATFORM_STR TAZ_BUILD_OS "/" TAZ_BUILD_ARCH
 
 const char *taz_payload_platform(void)
 {
@@ -72,6 +52,8 @@ size_t taz_payload_capability(uint8_t *buf, size_t bufsize)
         msg.operations_count = op;
     }
     msg.compression_count = 1U;
+    msg.has_host_info = true;
+    taz_host_info_fill(&msg.host_info);
     (void)strncpy(msg.compression[0], "NONE", sizeof(msg.compression[0]) - 1U);
 
     pb_ostream_t stream = pb_ostream_from_buffer(buf, bufsize);
@@ -89,6 +71,8 @@ size_t taz_payload_version_response(uint8_t *buf, size_t bufsize)
     (void)strncpy(msg.build, taz_build_id(), sizeof(msg.build) - 1U);
     (void)strncpy(msg.platform, taz_payload_platform(),
                   sizeof(msg.platform) - 1U);
+    msg.has_host_info = true;
+    taz_host_info_fill(&msg.host_info);
 
     pb_ostream_t stream = pb_ostream_from_buffer(buf, bufsize);
     if (!pb_encode(&stream, taz_v1_VersionResponse_fields, &msg))

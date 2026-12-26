@@ -9,6 +9,9 @@ typedef BOOL(WINAPI *query_full_process_image_name_fn_t)(HANDLE, DWORD, LPWSTR,
                                                          PDWORD);
 typedef LONG(WINAPI *rtl_get_version_fn_t)(PRTL_OSVERSIONINFOW);
 typedef DWORD(WINAPI *get_process_id_fn_t)(HANDLE);
+typedef BOOL(WINAPI *is_wow64_process2_fn_t)(HANDLE, USHORT *, USHORT *);
+typedef BOOL(WINAPI *is_wow64_process_fn_t)(HANDLE, PBOOL);
+typedef VOID(WINAPI *get_native_system_info_fn_t)(LPSYSTEM_INFO);
 typedef LONG(WINAPI *nt_query_information_process_fn_t)(HANDLE, ULONG, PVOID,
                                                         ULONG, PULONG);
 
@@ -56,6 +59,9 @@ static const char *const PROC_NAMES[TAZ_WIN32_PROC_COUNT] = {
     [TAZ_WIN32_DELETE_PROC_THREAD_ATTRIBUTE_LIST] =
         "DeleteProcThreadAttributeList",
     [TAZ_WIN32_GET_PROCESS_ID] = "GetProcessId",
+    [TAZ_WIN32_IS_WOW64_PROCESS2] = "IsWow64Process2",
+    [TAZ_WIN32_IS_WOW64_PROCESS] = "IsWow64Process",
+    [TAZ_WIN32_GET_NATIVE_SYSTEM_INFO] = "GetNativeSystemInfo",
 };
 
 bool taz_win32_fallbacks_forced(void)
@@ -67,8 +73,7 @@ bool taz_win32_fallbacks_forced(void)
 #endif
 }
 
-/* RtlGetVersion's answer; false if it cannot be had. */
-static bool kernel_version(DWORD *major, DWORD *minor)
+bool taz_win32_os_version(taz_win32_os_version_t *out)
 {
     HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     if (ntdll == NULL)
@@ -89,8 +94,12 @@ static bool kernel_version(DWORD *major, DWORD *minor)
     {
         return false;
     }
-    *major = info.dwMajorVersion;
-    *minor = info.dwMinorVersion;
+    out->major = info.dwMajorVersion;
+    out->minor = info.dwMinorVersion;
+    out->build = info.dwBuildNumber;
+    (void)memcpy(out->service_pack, info.szCSDVersion,
+                 sizeof(out->service_pack));
+    out->service_pack[(sizeof(out->service_pack) / sizeof(WCHAR)) - 1U] = L'\0';
     return true;
 }
 
@@ -105,10 +114,15 @@ bool taz_win32_at_least(DWORD major, DWORD minor)
     }
     /* A compile-time answer, constant in any one build. */
     /* cppcheck-suppress knownConditionTrueFalse */
-    else if (!taz_win32_fallbacks_forced() &&
-             !kernel_version(&have_major, &have_minor))
+    else if (!taz_win32_fallbacks_forced())
     {
-        return true;
+        taz_win32_os_version_t kernel;
+        if (!taz_win32_os_version(&kernel))
+        {
+            return true;
+        }
+        have_major = kernel.major;
+        have_minor = kernel.minor;
     }
     if (have_major != major)
     {
@@ -156,6 +170,94 @@ FARPROC taz_win32_proc(taz_win32_proc_id_t id)
     }
 
     return cached_proc(&g_proc_cache[id], L"kernel32.dll", PROC_NAMES[id]);
+}
+
+/* The IMAGE_FILE_MACHINE_* value of a SYSTEM_INFO processor architecture. */
+static WORD machine_of(WORD architecture)
+{
+    switch (architecture)
+    {
+        case PROCESSOR_ARCHITECTURE_INTEL:
+            return IMAGE_FILE_MACHINE_I386;
+        case PROCESSOR_ARCHITECTURE_AMD64:
+            return IMAGE_FILE_MACHINE_AMD64;
+        case PROCESSOR_ARCHITECTURE_ARM64:
+            return IMAGE_FILE_MACHINE_ARM64;
+        default:
+            return IMAGE_FILE_MACHINE_UNKNOWN;
+    }
+}
+
+void taz_win32_host_machine(WORD *native_machine, bool *wow64)
+{
+    is_wow64_process2_fn_t is_wow64_process2 =
+        (is_wow64_process2_fn_t)taz_win32_proc(TAZ_WIN32_IS_WOW64_PROCESS2);
+    if (is_wow64_process2 != NULL)
+    {
+        USHORT process = IMAGE_FILE_MACHINE_UNKNOWN;
+        USHORT native = IMAGE_FILE_MACHINE_UNKNOWN;
+        if (is_wow64_process2(GetCurrentProcess(), &process, &native))
+        {
+            *native_machine = native;
+            *wow64 = process != IMAGE_FILE_MACHINE_UNKNOWN;
+            return;
+        }
+    }
+
+    SYSTEM_INFO info;
+    (void)memset(&info, 0, sizeof(info));
+    get_native_system_info_fn_t get_native_system_info =
+        (get_native_system_info_fn_t)taz_win32_proc(
+            TAZ_WIN32_GET_NATIVE_SYSTEM_INFO);
+    if (get_native_system_info != NULL)
+    {
+        get_native_system_info(&info);
+    }
+    else
+    {
+        /* This describes the machine the process was built for, so a 32-bit
+         * process under WOW64 is told x86. Reached only where
+         * GetNativeSystemInfo is absent (Windows 2000, which has no 64-bit
+         * edition) or in a forced-fallbacks build, whose lookups are all
+         * missing by design. */
+        GetSystemInfo(&info);
+    }
+    *native_machine = machine_of(info.wProcessorArchitecture);
+
+    is_wow64_process_fn_t is_wow64_process =
+        (is_wow64_process_fn_t)taz_win32_proc(TAZ_WIN32_IS_WOW64_PROCESS);
+    BOOL under_wow64 = FALSE;
+    *wow64 = false;
+    if (is_wow64_process != NULL &&
+        is_wow64_process(GetCurrentProcess(), &under_wow64))
+    {
+        *wow64 = under_wow64 != FALSE;
+    }
+}
+
+bool taz_win32_image_os_version(WORD *major, WORD *minor)
+{
+    const BYTE *base = (const BYTE *)GetModuleHandleW(NULL);
+    if (base == NULL)
+    {
+        return false;
+    }
+    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+    {
+        return false;
+    }
+    const IMAGE_NT_HEADERS *nt =
+        (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE)
+    {
+        return false;
+    }
+    /* The linker's stamp is the floor the release checks verify, so it is
+     * read, not restated. */
+    *major = nt->OptionalHeader.MajorOperatingSystemVersion;
+    *minor = nt->OptionalHeader.MinorOperatingSystemVersion;
+    return true;
 }
 
 DWORD taz_win32_process_query_access(int need_vm_read)

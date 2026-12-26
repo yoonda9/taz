@@ -16,10 +16,31 @@ typedef struct _taz_v1_VersionRequest {
     char dummy_field;
 } taz_v1_VersionRequest;
 
+/* The host and the daemon's build (docs/api.md §1.3). */
+typedef struct _taz_v1_HostInfo {
+    /* "windows", "linux", "darwin" or "unknown". */
+    char os_family[16];
+    /* The host's OS version, e.g. "10.0.26100" or "6.8.0-49-generic". */
+    char os_version[65];
+    /* E.g. "Service Pack 3"; empty if none. */
+    char os_servicepack[64];
+    /* The hardware: "386", "amd64", "arm64" or "unknown". */
+    char machine_arch[16];
+    /* This build, in the same vocabulary as machine_arch. */
+    char process_arch[16];
+    /* A 32-bit daemon on 64-bit Windows. */
+    bool wow64;
+    /* The running daemon's OS floor, e.g. "5.0" or "10.0"; empty off Windows. */
+    char min_os_floor[16];
+} taz_v1_HostInfo;
+
 typedef struct _taz_v1_VersionResponse {
     char version[32];
     char build[64];
     char platform[32];
+    /* Unset by daemons older than protocol 1.1. */
+    bool has_host_info;
+    taz_v1_HostInfo host_info;
 } taz_v1_VersionResponse;
 
 /* CAPABILITY frame payload (docs/api.md §1.3). Sent by the daemon on connect
@@ -36,6 +57,9 @@ typedef struct _taz_v1_CapabilityPayload {
     /* Supported compression algorithm names in preferred order, e.g. ["NONE"]. */
     pb_size_t compression_count;
     char compression[4][16];
+    /* Unset by daemons older than protocol 1.1. */
+    bool has_host_info;
+    taz_v1_HostInfo host_info;
 } taz_v1_CapabilityPayload;
 
 /* CONFIGURATION_GET (0x0003) */
@@ -87,8 +111,9 @@ extern "C" {
 
 /* Initializer values for message structs */
 #define taz_v1_VersionRequest_init_default       {0}
-#define taz_v1_VersionResponse_init_default      {"", "", ""}
-#define taz_v1_CapabilityPayload_init_default    {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default}, 0, {"", "", "", ""}}
+#define taz_v1_HostInfo_init_default             {"", "", "", "", "", 0, ""}
+#define taz_v1_VersionResponse_init_default      {"", "", "", false, taz_v1_HostInfo_init_default}
+#define taz_v1_CapabilityPayload_init_default    {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default, taz_v1_UInt32Pair_init_default}, 0, {"", "", "", ""}, false, taz_v1_HostInfo_init_default}
 #define taz_v1_ConfigurationGetRequest_init_default {0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}}
 #define taz_v1_ConfigurationGetResponse_init_default {0, {taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default}}
 #define taz_v1_ConfigurationUpdateRequest_init_default {0, {taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default, taz_v1_KeyValue_init_default}}
@@ -97,8 +122,9 @@ extern "C" {
 #define taz_v1_RestartRequest_init_default       {0}
 #define taz_v1_RestartResponse_init_default      {0, 0}
 #define taz_v1_VersionRequest_init_zero          {0}
-#define taz_v1_VersionResponse_init_zero         {"", "", ""}
-#define taz_v1_CapabilityPayload_init_zero       {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero}, 0, {"", "", "", ""}}
+#define taz_v1_HostInfo_init_zero                {"", "", "", "", "", 0, ""}
+#define taz_v1_VersionResponse_init_zero         {"", "", "", false, taz_v1_HostInfo_init_zero}
+#define taz_v1_CapabilityPayload_init_zero       {0, 0, 0, {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 0, {taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero, taz_v1_UInt32Pair_init_zero}, 0, {"", "", "", ""}, false, taz_v1_HostInfo_init_zero}
 #define taz_v1_ConfigurationGetRequest_init_zero {0, {"", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}}
 #define taz_v1_ConfigurationGetResponse_init_zero {0, {taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero}}
 #define taz_v1_ConfigurationUpdateRequest_init_zero {0, {taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero, taz_v1_KeyValue_init_zero}}
@@ -108,14 +134,23 @@ extern "C" {
 #define taz_v1_RestartResponse_init_zero         {0, 0}
 
 /* Field tags (for use in manual encoding/decoding) */
+#define taz_v1_HostInfo_os_family_tag            1
+#define taz_v1_HostInfo_os_version_tag           2
+#define taz_v1_HostInfo_os_servicepack_tag       3
+#define taz_v1_HostInfo_machine_arch_tag         4
+#define taz_v1_HostInfo_process_arch_tag         5
+#define taz_v1_HostInfo_wow64_tag                6
+#define taz_v1_HostInfo_min_os_floor_tag         7
 #define taz_v1_VersionResponse_version_tag       1
 #define taz_v1_VersionResponse_build_tag         2
 #define taz_v1_VersionResponse_platform_tag      3
+#define taz_v1_VersionResponse_host_info_tag     4
 #define taz_v1_CapabilityPayload_protocol_major_tag 1
 #define taz_v1_CapabilityPayload_protocol_minor_tag 2
 #define taz_v1_CapabilityPayload_operations_tag  3
 #define taz_v1_CapabilityPayload_max_payload_sizes_tag 4
 #define taz_v1_CapabilityPayload_compression_tag 5
+#define taz_v1_CapabilityPayload_host_info_tag   6
 #define taz_v1_ConfigurationGetRequest_keys_tag  1
 #define taz_v1_ConfigurationGetResponse_config_tag 1
 #define taz_v1_ConfigurationUpdateRequest_config_tag 1
@@ -133,22 +168,37 @@ extern "C" {
 #define taz_v1_VersionRequest_CALLBACK NULL
 #define taz_v1_VersionRequest_DEFAULT NULL
 
+#define taz_v1_HostInfo_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, STRING,   os_family,         1) \
+X(a, STATIC,   SINGULAR, STRING,   os_version,        2) \
+X(a, STATIC,   SINGULAR, STRING,   os_servicepack,    3) \
+X(a, STATIC,   SINGULAR, STRING,   machine_arch,      4) \
+X(a, STATIC,   SINGULAR, STRING,   process_arch,      5) \
+X(a, STATIC,   SINGULAR, BOOL,     wow64,             6) \
+X(a, STATIC,   SINGULAR, STRING,   min_os_floor,      7)
+#define taz_v1_HostInfo_CALLBACK NULL
+#define taz_v1_HostInfo_DEFAULT NULL
+
 #define taz_v1_VersionResponse_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, STRING,   version,           1) \
 X(a, STATIC,   SINGULAR, STRING,   build,             2) \
-X(a, STATIC,   SINGULAR, STRING,   platform,          3)
+X(a, STATIC,   SINGULAR, STRING,   platform,          3) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  host_info,         4)
 #define taz_v1_VersionResponse_CALLBACK NULL
 #define taz_v1_VersionResponse_DEFAULT NULL
+#define taz_v1_VersionResponse_host_info_MSGTYPE taz_v1_HostInfo
 
 #define taz_v1_CapabilityPayload_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   protocol_major,    1) \
 X(a, STATIC,   SINGULAR, UINT32,   protocol_minor,    2) \
 X(a, STATIC,   REPEATED, UINT32,   operations,        3) \
 X(a, STATIC,   REPEATED, MESSAGE,  max_payload_sizes,   4) \
-X(a, STATIC,   REPEATED, STRING,   compression,       5)
+X(a, STATIC,   REPEATED, STRING,   compression,       5) \
+X(a, STATIC,   OPTIONAL, MESSAGE,  host_info,         6)
 #define taz_v1_CapabilityPayload_CALLBACK NULL
 #define taz_v1_CapabilityPayload_DEFAULT NULL
 #define taz_v1_CapabilityPayload_max_payload_sizes_MSGTYPE taz_v1_UInt32Pair
+#define taz_v1_CapabilityPayload_host_info_MSGTYPE taz_v1_HostInfo
 
 #define taz_v1_ConfigurationGetRequest_FIELDLIST(X, a) \
 X(a, STATIC,   REPEATED, STRING,   keys,              1)
@@ -192,6 +242,7 @@ X(a, STATIC,   SINGULAR, UINT32,   effective_delay_ms,   2)
 #define taz_v1_RestartResponse_DEFAULT NULL
 
 extern const pb_msgdesc_t taz_v1_VersionRequest_msg;
+extern const pb_msgdesc_t taz_v1_HostInfo_msg;
 extern const pb_msgdesc_t taz_v1_VersionResponse_msg;
 extern const pb_msgdesc_t taz_v1_CapabilityPayload_msg;
 extern const pb_msgdesc_t taz_v1_ConfigurationGetRequest_msg;
@@ -204,6 +255,7 @@ extern const pb_msgdesc_t taz_v1_RestartResponse_msg;
 
 /* Defines for backwards compatibility with code written before nanopb-0.4.0 */
 #define taz_v1_VersionRequest_fields &taz_v1_VersionRequest_msg
+#define taz_v1_HostInfo_fields &taz_v1_HostInfo_msg
 #define taz_v1_VersionResponse_fields &taz_v1_VersionResponse_msg
 #define taz_v1_CapabilityPayload_fields &taz_v1_CapabilityPayload_msg
 #define taz_v1_ConfigurationGetRequest_fields &taz_v1_ConfigurationGetRequest_msg
@@ -216,16 +268,17 @@ extern const pb_msgdesc_t taz_v1_RestartResponse_msg;
 
 /* Maximum encoded size of messages (where known) */
 #define TAZ_V1_TAZ_V1_DAEMON_CONTROL_PB_H_MAX_SIZE taz_v1_ConfigurationGetResponse_size
-#define taz_v1_CapabilityPayload_size            576
+#define taz_v1_CapabilityPayload_size            780
 #define taz_v1_ConfigurationGetRequest_size      4160
 #define taz_v1_ConfigurationGetResponse_size     20704
 #define taz_v1_ConfigurationUpdateRequest_size   20704
 #define taz_v1_ConfigurationUpdateResponse_size  16672
+#define taz_v1_HostInfo_size                     201
 #define taz_v1_RejectedKey_size                  388
 #define taz_v1_RestartRequest_size               6
 #define taz_v1_RestartResponse_size              8
 #define taz_v1_VersionRequest_size               0
-#define taz_v1_VersionResponse_size              131
+#define taz_v1_VersionResponse_size              335
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -6,9 +6,12 @@
 #include "taz/frame.h"
 #include "taz/payload.h"
 #include "taz/v1/common.pb.h"
+#include "taz/v1/daemon_control.pb.h"
 
-#define VERSION_PAYLOAD_BUFSZ 512U
 #define VERSION_SEND_BUFSZ (TAZ_FRAME_HEADER_SIZE + TAZ_FRAME_MAX_PAYLOAD_ERROR)
+
+_Static_assert(taz_v1_VersionResponse_size <= VERSION_PAYLOAD_BUFSZ,
+               "VersionResponse can exceed the VERSION payload buffer");
 
 static void write_frame(uint8_t type, uint8_t flags, uint16_t opcode,
                         uint32_t stream_id, const uint8_t *payload,

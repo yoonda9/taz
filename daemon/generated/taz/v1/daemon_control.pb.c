@@ -9,7 +9,10 @@
 PB_BIND(taz_v1_VersionRequest, taz_v1_VersionRequest, AUTO)
 
 
-PB_BIND(taz_v1_VersionResponse, taz_v1_VersionResponse, AUTO)
+PB_BIND(taz_v1_HostInfo, taz_v1_HostInfo, AUTO)
+
+
+PB_BIND(taz_v1_VersionResponse, taz_v1_VersionResponse, 2)
 
 
 PB_BIND(taz_v1_CapabilityPayload, taz_v1_CapabilityPayload, 2)

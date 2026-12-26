@@ -313,6 +313,7 @@ add_library(
     src/frame.c
     src/reassembly.c
     src/payload.c
+    src/host_info.c
     src/error.c
     src/config.c
     src/log.c
