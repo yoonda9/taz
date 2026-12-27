@@ -26,6 +26,13 @@ static void on_signal(uv_signal_t *handle, int signum)
 
 void taz_platform_init_signals(uv_loop_t *loop)
 {
+    /* Writing to a client that has disconnected raises SIGPIPE, whose
+     * default action kills the daemon; ignored, the write fails with EPIPE
+     * and only that connection closes. libuv leaves this to the application
+     * on Linux. uv_spawn resets every disposition in the child, so commands
+     * still start with the default action. */
+    (void)signal(SIGPIPE, SIG_IGN);
+
     (void)uv_signal_init(loop, &g_sigint);
     (void)uv_signal_start(&g_sigint, on_signal, SIGINT);
     (void)uv_signal_init(loop, &g_sigterm);

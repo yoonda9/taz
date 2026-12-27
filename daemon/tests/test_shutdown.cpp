@@ -32,7 +32,11 @@
 #include "taz/work.h"
 
 #ifndef _WIN32
+#include <cerrno>
 #include <csignal>
+
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -496,6 +500,37 @@ TEST(Shutdown, RealSigtermThroughPlatformSignalsReturnsCleanly)
 
     taz_work_reset_for_tests();
     taz_shutdown_reset_for_tests();
+}
+
+// A peer that disconnects while replies are still being written turns the
+// next write into EPIPE plus a SIGPIPE, whose default action would kill the
+// daemon. libuv leaves the signal to the application on Linux, so
+// taz_platform_init_signals must ignore it.
+TEST(Shutdown, WriteToAClosedPeerFailsInsteadOfKillingTheProcess)
+{
+    // The test runner may itself have been started with SIGPIPE ignored.
+    void (*const previous)(int) = signal(SIGPIPE, SIG_DFL);
+    ASSERT_NE(previous, SIG_ERR);
+
+    uv_loop_t loop{};
+    ASSERT_EQ(uv_loop_init(&loop), 0);
+    taz_platform_init_signals(&loop);
+
+    int fds[2] = {-1, -1};
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+    ASSERT_EQ(close(fds[1]), 0);
+    const char byte = 'x';
+    errno = 0;
+    const ssize_t written = write(fds[0], &byte, sizeof(byte));
+    const int write_errno = errno;
+    EXPECT_EQ(written, -1);
+    EXPECT_EQ(write_errno, EPIPE);
+    EXPECT_EQ(close(fds[0]), 0);
+
+    taz_platform_close_signals();
+    ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
+    ASSERT_EQ(uv_loop_close(&loop), 0);
+    (void)signal(SIGPIPE, previous);
 }
 
 #endif // !_WIN32

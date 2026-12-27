@@ -10,7 +10,8 @@ extern "C"
 
     /* Install OS-level signal handlers on the given loop so that Ctrl+C /
      * SIGTERM causes uv_run to return.
-     * POSIX: registers uv_signal_t watchers for SIGINT and SIGTERM.
+     * POSIX: registers uv_signal_t watchers for SIGINT and SIGTERM, and
+     *        ignores SIGPIPE for the life of the process.
      * Win32:  registers a SetConsoleCtrlHandler that wakes the loop, and
      *         re-enables CTRL_C for this process (a RESTART successor is
      *         spawned in a new process group, which starts with CTRL_C

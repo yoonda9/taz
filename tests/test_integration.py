@@ -2661,6 +2661,27 @@ class TestProcessOps:
             assert time.monotonic() - start < 2.0
             other.process.list()
 
+    @pytest.mark.skipif(
+        sys.platform != "linux", reason="signal dispositions are read from /proc"
+    )
+    def test_daemon_ignores_sigpipe_but_its_children_do_not(
+        self, taz_client: TazClient, daemon: Daemon
+    ) -> None:
+        def ignores_sigpipe(status: str) -> bool:
+            match = re.search(r"^SigIgn:\s*([0-9a-f]+)$", status, re.MULTILINE)
+            assert match is not None
+            # Bit n-1 is signal n. SIGPIPE is 13 on Linux; the signal module
+            # has no such name when type-checked for Windows.
+            return bool(int(match[1], 16) >> (13 - 1) & 1)
+
+        # A reply written to a client that has gone must not kill the daemon.
+        assert ignores_sigpipe(Path(f"/proc/{daemon.pid}/status").read_text())
+        # A command must still get the default action. Not a Python child:
+        # the interpreter ignores SIGPIPE itself.
+        child = taz_client.command.exec("cat", args=["/proc/self/status"])
+        assert child.exit_code == 0
+        assert not ignores_sigpipe(child.stdout.decode())
+
     def test_sigterm_mid_process_list_exit_audit_passes(
         self, taz_client: TazClient, daemon: Daemon
     ) -> None:
