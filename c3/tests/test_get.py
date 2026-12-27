@@ -239,6 +239,7 @@ class TestGet:
         dest = tmp_path / "dest.bin"
         result = client.file.get("/remote/src", str(dest))
         assert result == FileTransfer(size=len(data), checksum=checksum)
+        assert result.sha256 is None
         assert dest.read_bytes() == data
         # No leftover temp file next to the destination.
         assert list(tmp_path.iterdir()) == [dest]

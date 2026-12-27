@@ -13,6 +13,7 @@
 #include "taz/error.h"
 #include "taz/fsutil.h"
 #include "taz/response.h"
+#include "taz/sha256.h"
 #include "taz/v1/file.pb.h"
 #include "taz/work.h"
 
@@ -41,11 +42,11 @@ typedef enum
 
 /* Carries everything a FILE_PUT transfer needs across its lifetime: the
  * write sink/stream/opcode, the request snapshot, the heap temp path, the
- * open fd, running progress (written bytes + CRC), the growable pending
- * buffer FILE_CHUNK payloads are copied into (the reassembly buffer is only
- * valid for the duration of the on_chunk call), and the taz_stream_ops_t
- * instance registered on the stream. Heap-allocated per transfer, freed
- * exactly once by put_release. */
+ * open fd, running progress (written bytes + CRC + SHA-256), the growable
+ * pending buffer FILE_CHUNK payloads are copied into (the reassembly buffer
+ * is only valid for the duration of the on_chunk call), and the
+ * taz_stream_ops_t instance registered on the stream. Heap-allocated per
+ * transfer, freed exactly once by put_release. */
 typedef struct
 {
     taz_dispatch_t *d;
@@ -67,12 +68,14 @@ typedef struct
      * already moved into writing/written. Event-loop-thread owned (only
      * put_on_chunk/put_advance touch it), so the request-size bound check
      * below never races put_write_work's pool-thread update of written;
-     * written/crc stay pool-owned until the per-step done callback's
+     * written/crc/sha stay pool-owned until the per-step done callback's
      * happens-before makes them safe to read on the loop thread again. */
     uint64_t accepted;
 
     uint64_t written;
     uint32_t crc;
+    /* Initialised and fed only when req.want_sha256 is set. */
+    taz_sha256_ctx_t sha;
 
     /* Bytes queued from on_chunk but not yet handed to a write step. */
     uint8_t *pending;
@@ -656,8 +659,26 @@ static void put_open_done(void *user, int closing)
 
 /* -------------------------------------------------------------------------
  * Chunk phase: write everything queued, looping over short writes, at the
- * running offset, updating the CRC per byte actually persisted.
+ * running offset, updating the CRC (and the SHA-256, if asked for) per byte
+ * actually persisted.
  * ------------------------------------------------------------------------- */
+
+static taz_file_put_write_fn_t g_put_write_override = NULL;
+
+void taz_file_put_set_write_for_tests(taz_file_put_write_fn_t fn)
+{
+    g_put_write_override = fn;
+}
+
+static int put_write_at(uv_fs_t *req, uv_file file, const uv_buf_t *buf,
+                        int64_t offset)
+{
+    if (g_put_write_override != NULL)
+    {
+        return g_put_write_override(req, file, buf, offset);
+    }
+    return uv_fs_write(NULL, req, file, buf, 1, offset, NULL);
+}
 
 static void put_write_work(void *user)
 {
@@ -669,8 +690,8 @@ static void put_write_work(void *user)
         uv_buf_t buf = uv_buf_init((char *)pctx->writing + off,
                                    (unsigned int)(pctx->writing_len - off));
         uv_fs_t req;
-        const int n = uv_fs_write(NULL, &req, pctx->fd, &buf, 1,
-                                  (int64_t)pctx->written, NULL);
+        const int n =
+            put_write_at(&req, pctx->fd, &buf, (int64_t)pctx->written);
         if (n <= 0)
         {
             pctx->error_code = taz_error_from_fs_req(&req);
@@ -682,6 +703,10 @@ static void put_write_work(void *user)
 
         pctx->crc =
             taz_crc32c_update(pctx->crc, pctx->writing + off, (size_t)n);
+        if (pctx->req.want_sha256)
+        {
+            taz_sha256_update(&pctx->sha, pctx->writing + off, (size_t)n);
+        }
         pctx->written += (uint64_t)n;
         off += (size_t)n;
     }
@@ -794,9 +819,18 @@ static void put_finish_done(void *user, int closing)
     {
         taz_v1_FilePutResponse resp = taz_v1_FilePutResponse_init_zero;
         resp.which_phase = taz_v1_FilePutResponse_confirm_tag;
+        /* init_zero covers only the oneof's first member, and sha256 is not
+         * assigned below unless the request asked for it. */
+        resp.phase.confirm = (taz_v1_FilePutResponse_Confirmation)
+            taz_v1_FilePutResponse_Confirmation_init_zero;
         resp.phase.confirm.bytes_written = pctx->written;
         resp.phase.confirm.checksum.size = 4U;
         taz_crc32c_to_le(pctx->crc, resp.phase.confirm.checksum.bytes);
+        if (pctx->req.want_sha256)
+        {
+            resp.phase.confirm.sha256.size = TAZ_SHA256_DIGEST_SIZE;
+            taz_sha256_final(&pctx->sha, resp.phase.confirm.sha256.bytes);
+        }
         taz_response_send(pctx->write_fn, pctx->write_ctx, pctx->stream_id,
                           pctx->opcode, taz_v1_FilePutResponse_fields, &resp);
     }
@@ -857,6 +891,10 @@ void handle_file_put(taz_dispatch_t *d, const taz_frame_header_t *header,
     pctx->opcode = header->opcode;
     pctx->req = req;
     pctx->state = PUT_STATE_OPENING;
+    if (req.want_sha256)
+    {
+        taz_sha256_init(&pctx->sha);
+    }
 
     pctx->ops.on_chunk = put_on_chunk;
     pctx->ops.cancel = put_cancel;

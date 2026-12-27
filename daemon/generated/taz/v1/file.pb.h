@@ -18,6 +18,8 @@ typedef struct _taz_v1_FilePutRequest {
     /* POSIX mode bits. */
     uint32_t permissions;
     bool overwrite;
+    /* Return the SHA-256 of the written bytes in Confirmation.sha256. */
+    bool want_sha256;
 } taz_v1_FilePutRequest;
 
 typedef struct _taz_v1_FilePutResponse_Ack {
@@ -25,10 +27,14 @@ typedef struct _taz_v1_FilePutResponse_Ack {
 } taz_v1_FilePutResponse_Ack;
 
 typedef PB_BYTES_ARRAY_T(4) taz_v1_FilePutResponse_Confirmation_checksum_t;
+typedef PB_BYTES_ARRAY_T(32) taz_v1_FilePutResponse_Confirmation_sha256_t;
 typedef struct _taz_v1_FilePutResponse_Confirmation {
     uint64_t bytes_written;
     /* CRC32C of the written file, 4 bytes little-endian. */
     taz_v1_FilePutResponse_Confirmation_checksum_t checksum;
+    /* SHA-256 of the written bytes, 32 bytes. Empty unless want_sha256 was
+ set, and always empty from a daemon older than protocol minor 2. */
+    taz_v1_FilePutResponse_Confirmation_sha256_t sha256;
 } taz_v1_FilePutResponse_Confirmation;
 
 /* Two RESPONSE frames are sent on the FILE_PUT stream: `ack` before the
@@ -152,10 +158,10 @@ extern "C" {
 #endif
 
 /* Initializer values for message structs */
-#define taz_v1_FilePutRequest_init_default       {"", 0, 0, 0}
+#define taz_v1_FilePutRequest_init_default       {"", 0, 0, 0, 0}
 #define taz_v1_FilePutResponse_init_default      {0, {taz_v1_FilePutResponse_Ack_init_default}}
 #define taz_v1_FilePutResponse_Ack_init_default  {0}
-#define taz_v1_FilePutResponse_Confirmation_init_default {0, {0, {0}}}
+#define taz_v1_FilePutResponse_Confirmation_init_default {0, {0, {0}}, {0, {0}}}
 #define taz_v1_FileGetRequest_init_default       {""}
 #define taz_v1_FileGetResponse_init_default      {0, 0, {0, {0}}}
 #define taz_v1_FileCreateRequest_init_default    {"", {{NULL}, NULL}, 0}
@@ -173,10 +179,10 @@ extern "C" {
 #define taz_v1_DirListResponse_init_default      {0, {taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default, taz_v1_DirEntry_init_default}}
 #define taz_v1_DirRemoveRequest_init_default     {"", 0}
 #define taz_v1_DirRemoveResponse_init_default    {0}
-#define taz_v1_FilePutRequest_init_zero          {"", 0, 0, 0}
+#define taz_v1_FilePutRequest_init_zero          {"", 0, 0, 0, 0}
 #define taz_v1_FilePutResponse_init_zero         {0, {taz_v1_FilePutResponse_Ack_init_zero}}
 #define taz_v1_FilePutResponse_Ack_init_zero     {0}
-#define taz_v1_FilePutResponse_Confirmation_init_zero {0, {0, {0}}}
+#define taz_v1_FilePutResponse_Confirmation_init_zero {0, {0, {0}}, {0, {0}}}
 #define taz_v1_FileGetRequest_init_zero          {""}
 #define taz_v1_FileGetResponse_init_zero         {0, 0, {0, {0}}}
 #define taz_v1_FileCreateRequest_init_zero       {"", {{NULL}, NULL}, 0}
@@ -200,9 +206,11 @@ extern "C" {
 #define taz_v1_FilePutRequest_size_tag           2
 #define taz_v1_FilePutRequest_permissions_tag    3
 #define taz_v1_FilePutRequest_overwrite_tag      4
+#define taz_v1_FilePutRequest_want_sha256_tag    5
 #define taz_v1_FilePutResponse_Ack_ready_tag     1
 #define taz_v1_FilePutResponse_Confirmation_bytes_written_tag 1
 #define taz_v1_FilePutResponse_Confirmation_checksum_tag 2
+#define taz_v1_FilePutResponse_Confirmation_sha256_tag 3
 #define taz_v1_FilePutResponse_ack_tag           1
 #define taz_v1_FilePutResponse_confirm_tag       2
 #define taz_v1_FileGetRequest_src_tag            1
@@ -245,7 +253,8 @@ extern "C" {
 X(a, STATIC,   SINGULAR, STRING,   dest,              1) \
 X(a, STATIC,   SINGULAR, UINT64,   size,              2) \
 X(a, STATIC,   SINGULAR, UINT32,   permissions,       3) \
-X(a, STATIC,   SINGULAR, BOOL,     overwrite,         4)
+X(a, STATIC,   SINGULAR, BOOL,     overwrite,         4) \
+X(a, STATIC,   SINGULAR, BOOL,     want_sha256,       5)
 #define taz_v1_FilePutRequest_CALLBACK NULL
 #define taz_v1_FilePutRequest_DEFAULT NULL
 
@@ -264,7 +273,8 @@ X(a, STATIC,   SINGULAR, BOOL,     ready,             1)
 
 #define taz_v1_FilePutResponse_Confirmation_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT64,   bytes_written,     1) \
-X(a, STATIC,   SINGULAR, BYTES,    checksum,          2)
+X(a, STATIC,   SINGULAR, BYTES,    checksum,          2) \
+X(a, STATIC,   SINGULAR, BYTES,    sha256,            3)
 #define taz_v1_FilePutResponse_Confirmation_CALLBACK NULL
 #define taz_v1_FilePutResponse_Confirmation_DEFAULT NULL
 
@@ -433,10 +443,10 @@ extern const pb_msgdesc_t taz_v1_DirRemoveResponse_msg;
 #define taz_v1_FileDeleteResponse_size           2
 #define taz_v1_FileGetRequest_size               1026
 #define taz_v1_FileGetResponse_size              23
-#define taz_v1_FilePutRequest_size               1045
+#define taz_v1_FilePutRequest_size               1047
 #define taz_v1_FilePutResponse_Ack_size          2
-#define taz_v1_FilePutResponse_Confirmation_size 17
-#define taz_v1_FilePutResponse_size              19
+#define taz_v1_FilePutResponse_Confirmation_size 51
+#define taz_v1_FilePutResponse_size              53
 #define taz_v1_FileStatRequest_size              1026
 #define taz_v1_FileStatResponse_size             1132
 

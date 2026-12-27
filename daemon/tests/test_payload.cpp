@@ -71,7 +71,7 @@ TEST(Payload, CapabilityRoundTrip)
     ASSERT_TRUE(pb_decode(&stream, taz_v1_CapabilityPayload_fields, &cap));
 
     EXPECT_EQ(cap.protocol_major, 1U);
-    EXPECT_EQ(cap.protocol_minor, 1U);
+    EXPECT_EQ(cap.protocol_minor, 2U);
     ASSERT_GE(cap.compression_count, 1U);
     EXPECT_STREQ(cap.compression[0], "NONE");
 }
@@ -181,7 +181,7 @@ TEST(Payload, PlatformNamesTheBuildArch)
     EXPECT_EQ(expected.find("unknown"), std::string::npos);
 }
 
-TEST(Payload, CapabilityProtocolMinorIsOne)
+TEST(Payload, CapabilityProtocolMinorIsTwo)
 {
     uint8_t buf[TAZ_FRAME_MAX_PAYLOAD_CAPABILITY];
     const size_t n = taz_payload_capability(buf, sizeof(buf));
@@ -190,7 +190,7 @@ TEST(Payload, CapabilityProtocolMinorIsOne)
     taz_v1_CapabilityPayload cap = taz_v1_CapabilityPayload_init_zero;
     pb_istream_t stream = pb_istream_from_buffer(buf, n);
     ASSERT_TRUE(pb_decode(&stream, taz_v1_CapabilityPayload_fields, &cap));
-    EXPECT_EQ(cap.protocol_minor, 1U);
+    EXPECT_EQ(cap.protocol_minor, 2U);
 }
 
 // ---------------------------------------------------------------------------

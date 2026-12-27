@@ -258,7 +258,7 @@ Client                          Daemon
   │──── FILE_CHUNK [CONT] ─────▶│   stream_id=S; ...
   │──── FILE_CHUNK ─────────────▶│   stream_id=S; final chunk (CONT cleared)
   │                               │
-  │◀─── RESPONSE ───────────────│   stream_id=S; bytes_written, checksum
+  │◀─── RESPONSE ───────────────│   stream_id=S; bytes_written, checksum[, sha256]
 ```
 
 ### 8.2 Download (daemon → client)
@@ -280,7 +280,7 @@ Client                          Daemon
 - Chunk size is bounded by `FILE_CHUNK` max payload (default 64 KiB)
 - The `CONTINUATION` flag distinguishes intermediate chunks from the final one; the `stream_id` distinguishes concurrent transfers
 - Total file size is communicated in the initial request/response metadata so the receiver can pre-allocate or validate disk space
-- File integrity is verified with a checksum in the metadata exchange (see [api.md §Checksums](api.md#checksums))
+- File integrity is verified with a checksum in the metadata exchange, and an upload can also ask for a SHA-256 of what was written (see [api.md §Checksums](api.md#checksums))
 
 ### 8.4 Failure and Cancellation
 
@@ -298,6 +298,8 @@ The `CAPABILITY` frame payload is a protobuf message containing:
 - **Max payload sizes** — `map<uint32, uint32>` keyed by frame `type` byte (§4.2), giving per-type overrides for the defaults in §6. Keyed by integer, not string, so `FILE_CHUNK` (which has no protobuf schema name) can appear.
 - **Compression algorithms** — ordered list of algorithms this daemon supports (e.g., `[NONE, LZ4]`). The client picks one from the list (or `NONE`) and MUST send its selection in a `CONFIGURATION_UPDATE` request under key `compression` before setting the `COMPRESSED` flag on any frame. Until a selection is made, `COMPRESSED` MUST NOT be set. Daemons that advertise only `NONE` need not implement compression at all.
 - **Host facts** — the host's OS version and architecture and the daemon's own build (`HostInfo`, [api.md §1.3](api.md#hostinfo)), added in minor 1; absent from older daemons.
+
+Minor 2 adds no capability field: it marks a daemon that honours `want_sha256` on `FILE_PUT` ([api.md §4.1](api.md#41-put-file)).
 
 Future extension: if per-frame algorithm selection is ever needed, it will be carried in currently-reserved flag bits or in an extended header — not by overloading `COMPRESSED`.
 

@@ -8,16 +8,18 @@ from typing import ClassVar as _ClassVar, Optional as _Optional, Union as _Union
 DESCRIPTOR: _descriptor.FileDescriptor
 
 class FilePutRequest(_message.Message):
-    __slots__ = ("dest", "size", "permissions", "overwrite")
+    __slots__ = ("dest", "size", "permissions", "overwrite", "want_sha256")
     DEST_FIELD_NUMBER: _ClassVar[int]
     SIZE_FIELD_NUMBER: _ClassVar[int]
     PERMISSIONS_FIELD_NUMBER: _ClassVar[int]
     OVERWRITE_FIELD_NUMBER: _ClassVar[int]
+    WANT_SHA256_FIELD_NUMBER: _ClassVar[int]
     dest: str
     size: int
     permissions: int
     overwrite: bool
-    def __init__(self, dest: _Optional[str] = ..., size: _Optional[int] = ..., permissions: _Optional[int] = ..., overwrite: _Optional[bool] = ...) -> None: ...
+    want_sha256: bool
+    def __init__(self, dest: _Optional[str] = ..., size: _Optional[int] = ..., permissions: _Optional[int] = ..., overwrite: _Optional[bool] = ..., want_sha256: _Optional[bool] = ...) -> None: ...
 
 class FilePutResponse(_message.Message):
     __slots__ = ("ack", "confirm")
@@ -27,12 +29,14 @@ class FilePutResponse(_message.Message):
         ready: bool
         def __init__(self, ready: _Optional[bool] = ...) -> None: ...
     class Confirmation(_message.Message):
-        __slots__ = ("bytes_written", "checksum")
+        __slots__ = ("bytes_written", "checksum", "sha256")
         BYTES_WRITTEN_FIELD_NUMBER: _ClassVar[int]
         CHECKSUM_FIELD_NUMBER: _ClassVar[int]
+        SHA256_FIELD_NUMBER: _ClassVar[int]
         bytes_written: int
         checksum: bytes
-        def __init__(self, bytes_written: _Optional[int] = ..., checksum: _Optional[bytes] = ...) -> None: ...
+        sha256: bytes
+        def __init__(self, bytes_written: _Optional[int] = ..., checksum: _Optional[bytes] = ..., sha256: _Optional[bytes] = ...) -> None: ...
     ACK_FIELD_NUMBER: _ClassVar[int]
     CONFIRM_FIELD_NUMBER: _ClassVar[int]
     ack: FilePutResponse.Ack

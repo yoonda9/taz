@@ -3,6 +3,8 @@
 
 #include <stdint.h>
 
+#include <uv.h>
+
 #include "taz/dispatch.h"
 #include "taz/frame.h"
 
@@ -27,12 +29,24 @@ extern "C"
      * The final chunk (CONTINUATION clear) triggers fsync + close + an
      * atomic rename into dest and FilePutResponse{confirm{bytes_written,
      * checksum}}; any failure sends ERROR, unlinks the temp, and leaves
-     * dest untouched. Every blocking call runs via taz_work_submit_step, so
+     * dest untouched. When the request sets want_sha256, the confirm also
+     * carries the SHA-256 of the bytes written, hashed as they are written.
+     * Every blocking call runs via taz_work_submit_step, so
      * taz_work_begin_shutdown lets an in-flight upload finish before its
      * done callback sees closing. Closes the stream itself. */
     void handle_file_put(taz_dispatch_t *d, const taz_frame_header_t *header,
                          const uint8_t *payload,
                          taz_dispatch_write_fn_t write_fn, void *ctx);
+
+    /* Test-only replacement for the uv_fs_write call of FILE_PUT's write
+     * step, to drive short writes. It must return and fill req as a
+     * synchronous uv_fs_write does: the handler reads req on failure and
+     * cleans it up. It runs on a pool thread. NULL restores uv_fs_write.
+     * Process-global; set it and restore NULL only while no transfer is in
+     * flight. */
+    typedef int (*taz_file_put_write_fn_t)(uv_fs_t *req, uv_file file,
+                                           const uv_buf_t *buf, int64_t offset);
+    void taz_file_put_set_write_for_tests(taz_file_put_write_fn_t fn);
 
     /* Async FILE_GET handler: decode FileGetRequest, reject an empty src
      * with INVALID_REQUEST, then register stream_ops (abort/cancel/

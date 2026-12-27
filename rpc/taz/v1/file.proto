@@ -17,6 +17,8 @@ message FilePutRequest {
   // POSIX mode bits.
   uint32 permissions = 3;
   bool overwrite = 4;
+  // Return the SHA-256 of the written bytes in Confirmation.sha256.
+  bool want_sha256 = 5;
 }
 
 // Two RESPONSE frames are sent on the FILE_PUT stream: `ack` before the
@@ -29,6 +31,9 @@ message FilePutResponse {
     uint64 bytes_written = 1;
     // CRC32C of the written file, 4 bytes little-endian.
     bytes checksum = 2;
+    // SHA-256 of the written bytes, 32 bytes. Empty unless want_sha256 was
+    // set, and always empty from a daemon older than protocol minor 2.
+    bytes sha256 = 3;
   }
   oneof phase {
     Ack ack = 1;

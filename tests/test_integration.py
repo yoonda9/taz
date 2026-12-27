@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gc
+import hashlib
 import ntpath
 import os
 import re
@@ -466,7 +468,7 @@ class TestHostInfo:
         assert cap.HasField("host_info")
         assert info.HasField("host_info")
         assert cap.host_info == info.host_info
-        assert cap.protocol_minor == 1
+        assert cap.protocol_minor == 2
 
     def test_process_arch_matches_the_binary_and_platform(
         self, taz_client: TazClient, daemon_binary: Path
@@ -2118,6 +2120,29 @@ class TestFileTransfer:
         assert get_result == put_result
         assert download.read_bytes() == data
         self._no_temps(tmp_path)
+
+    @pytest.mark.valgrind
+    @pytest.mark.parametrize("size", [0, 1024, 4 * 1024 * 1024 + 1])
+    def test_put_sha256_matches_the_file_on_disk(
+        self, taz_client: TazClient, tmp_path: Path, size: int
+    ) -> None:
+        data = os.urandom(size)
+        src = tmp_path / "src.bin"
+        src.write_bytes(data)
+        remote_path = tmp_path / "uploaded.bin"
+
+        put_result = taz_client.file.put(str(src), str(remote_path), sha256=True)
+        on_disk = remote_path.read_bytes()
+        assert on_disk == data
+        assert put_result == FileTransfer(
+            size=size,
+            checksum=self._crc(data),
+            sha256=hashlib.sha256(on_disk).digest(),
+        )
+
+        download = tmp_path / "downloaded.bin"
+        get_result = taz_client.file.get(str(remote_path), str(download))
+        assert get_result == dataclasses.replace(put_result, sha256=None)
 
     def test_put_reports_custom_permissions_on_posix(
         self, taz_client: TazClient, tmp_path: Path

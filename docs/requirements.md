@@ -103,7 +103,7 @@ The daemon exposes the following functionality. RTOS daemons may implement a sub
 
 Must support **large file transfers** — files that exceed available memory must stream in chunks without requiring the full file in memory on either side.
 
-File integrity is verified with CRC32C checksums returned in the transfer metadata.
+File integrity is verified with CRC32C checksums returned in the transfer metadata, and an upload can also return a SHA-256 on request. Both guard against corruption, not tampering.
 
 ### 5.5 Advanced
 

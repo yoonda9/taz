@@ -55,7 +55,11 @@ class TazProtocolError(TazConnectionError):
 
 
 class TazChecksumError(TazError):
-    """A file transfer's CRC32C checksum did not match."""
+    """A file transfer's digest did not match.
+
+    The CRC32C, or the SHA-256 when one was asked for; ``expected`` and
+    ``actual`` are 4 or 32 bytes accordingly.
+    """
 
     def __init__(self, expected: bytes, actual: bytes) -> None:
         super().__init__(

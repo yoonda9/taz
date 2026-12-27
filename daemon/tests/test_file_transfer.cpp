@@ -3,6 +3,7 @@
 // after-work path (taz/work.h's taz_work_submit_step) actually runs.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include "handlers/file_transfer.h"
 #include "taz/crc32c.h"
 #include "taz/fsutil.h"
+#include "taz/sha256.h"
 #include "taz/v1/advanced.pb.h"
 #include "taz/v1/common.pb.h"
 #include "taz/v1/file.pb.h"
@@ -30,7 +32,8 @@ namespace
 {
 
 std::vector<uint8_t> encode_put_request(const std::string &dest, uint64_t size,
-                                        uint32_t permissions, bool overwrite)
+                                        uint32_t permissions, bool overwrite,
+                                        bool want_sha256 = false)
 {
     taz_v1_FilePutRequest req = taz_v1_FilePutRequest_init_zero;
     if (!dest.empty())
@@ -40,6 +43,7 @@ std::vector<uint8_t> encode_put_request(const std::string &dest, uint64_t size,
     req.size = size;
     req.permissions = permissions;
     req.overwrite = overwrite;
+    req.want_sha256 = want_sha256;
     std::vector<uint8_t> buf(taz_v1_FilePutRequest_size);
     pb_ostream_t ostream = pb_ostream_from_buffer(buf.data(), buf.size());
     EXPECT_TRUE(pb_encode(&ostream, taz_v1_FilePutRequest_fields, &req));
@@ -77,8 +81,23 @@ void ExpectAck(const std::vector<uint8_t> &frame)
     EXPECT_TRUE(resp.phase.ack.ready);
 }
 
+std::string ToHex(const uint8_t *bytes, size_t len)
+{
+    static const char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(len * 2U);
+    for (size_t i = 0U; i < len; ++i)
+    {
+        hex.push_back(digits[bytes[i] >> 4U]);
+        hex.push_back(digits[bytes[i] & 0x0FU]);
+    }
+    return hex;
+}
+
+// sha256_hex empty means the request did not ask: no digest may be sent.
 void ExpectConfirm(const std::vector<uint8_t> &frame, uint64_t bytes_written,
-                   const std::string &content)
+                   const std::string &content,
+                   const std::string &sha256_hex = "")
 {
     const taz_frame_header_t h = unpack_header(frame);
     EXPECT_EQ(h.type,
@@ -95,7 +114,54 @@ void ExpectConfirm(const std::vector<uint8_t> &frame, uint64_t bytes_written,
     taz_crc32c_to_le(crc, expected);
     ASSERT_EQ(resp.phase.confirm.checksum.size, 4U);
     EXPECT_EQ(std::memcmp(resp.phase.confirm.checksum.bytes, expected, 4U), 0);
+
+    EXPECT_EQ(
+        ToHex(resp.phase.confirm.sha256.bytes, resp.phase.confirm.sha256.size),
+        sha256_hex);
 }
+
+std::string Alphabet(size_t len)
+{
+    std::string s;
+    s.reserve(len);
+    for (size_t i = 0U; i < len; ++i)
+    {
+        s.push_back(static_cast<char>('A' + (i % 26U)));
+    }
+    return s;
+}
+
+// Stands in for uv_fs_write and takes only part of each buffer, so the write
+// step has to loop over real short writes that still end in success.
+constexpr unsigned kShortWriteMax = 999U;
+std::atomic<size_t> g_short_write_calls{0U};
+
+int ShortWrite(uv_fs_t *req, uv_file file, const uv_buf_t *buf, int64_t offset)
+{
+    g_short_write_calls.fetch_add(1U);
+    const auto len = static_cast<unsigned>(buf->len);
+    const uv_buf_t part =
+        uv_buf_init(buf->base, len < kShortWriteMax ? len : kShortWriteMax);
+    return uv_fs_write(nullptr, req, file, &part, 1U, offset, nullptr);
+}
+
+class ScopedShortWrites
+{
+  public:
+    ScopedShortWrites()
+    {
+        g_short_write_calls.store(0U);
+        taz_file_put_set_write_for_tests(ShortWrite);
+    }
+    ~ScopedShortWrites()
+    {
+        taz_file_put_set_write_for_tests(nullptr);
+    }
+    ScopedShortWrites(const ScopedShortWrites &) = delete;
+    ScopedShortWrites &operator=(const ScopedShortWrites &) = delete;
+    ScopedShortWrites(ScopedShortWrites &&) = delete;
+    ScopedShortWrites &operator=(ScopedShortWrites &&) = delete;
+};
 
 std::vector<uint8_t> ToBytes(const std::string &s)
 {
@@ -1023,6 +1089,177 @@ TEST_F(FileHandlerTest,
     EXPECT_EQ(ActiveStreamCount(), 0U);
     EXPECT_EQ(RefCount(), UnrefCount());
 }
+
+// ---------------------------------------------------------------------------
+// want_sha256. The expected digests are hashlib's.
+// ---------------------------------------------------------------------------
+
+TEST_F(FileHandlerTest, PutWithSha256OneChunkReturnsTheDigest)
+{
+    const std::string dest = JoinDir("sha_one.txt");
+    const std::string content = "abc";
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, content.size(), 0U, false, true),
+                    60U);
+    DispatchChunk(60U, ToBytes(content), /*last=*/true);
+
+    ASSERT_EQ(Frames().size(), 2U);
+    ExpectConfirm(
+        Frames()[1], content.size(), content,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+
+TEST_F(FileHandlerTest, PutWithSha256ManyChunksReturnsTheDigest)
+{
+    const std::string dest = JoinDir("sha_many.txt");
+    const size_t chunk_size = static_cast<size_t>(64U) * 1024U;
+    const std::string content = Alphabet(static_cast<size_t>(200U) * 1024U);
+    const std::string expected =
+        "447a96e4db5a6d4b70038aefbd0483d36e77b25eb32ed598b26de39c82252b15";
+
+    uint8_t one_shot[TAZ_SHA256_DIGEST_SIZE];
+    taz_sha256(content.data(), content.size(), one_shot);
+    EXPECT_EQ(ToHex(one_shot, sizeof(one_shot)), expected);
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, content.size(), 0U, false, true),
+                    61U);
+    for (size_t sent = 0U; sent < content.size(); sent += chunk_size)
+    {
+        DispatchChunk(61U, ToBytes(content.substr(sent, chunk_size)),
+                      /*last=*/sent + chunk_size >= content.size());
+    }
+
+    ASSERT_EQ(Frames().size(), 2U);
+    ExpectConfirm(Frames()[1], content.size(), content, expected);
+    EXPECT_EQ(ReadFileBytes(dest), content);
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+
+TEST_F(FileHandlerTest, PutWithSha256ZeroSizeReturnsTheEmptyDigest)
+{
+    const std::string dest = JoinDir("sha_empty.txt");
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, 0U, 0U, false, true), 62U);
+    DispatchChunk(62U, {}, /*last=*/true);
+
+    ASSERT_EQ(Frames().size(), 2U);
+    ExpectConfirm(
+        Frames()[1], 0U, "",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+
+TEST_F(FileHandlerTest, PutWithoutSha256SendsNoDigestBytes)
+{
+    const std::string dest = JoinDir("sha_absent.txt");
+    const std::string content = "abc";
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, content.size(), 0U, false), 63U);
+    DispatchChunk(63U, ToBytes(content), /*last=*/true);
+
+    ASSERT_EQ(Frames().size(), 2U);
+    taz_v1_FilePutResponse resp = decode_put_response(Frames()[1]);
+    ASSERT_EQ(resp.which_phase, taz_v1_FilePutResponse_confirm_tag);
+    // Encoding the reply again with the digest cleared gives the bytes sent.
+    resp.phase.confirm.sha256.size = 0U;
+    std::vector<uint8_t> without(taz_v1_FilePutResponse_size);
+    pb_ostream_t ostream =
+        pb_ostream_from_buffer(without.data(), without.size());
+    ASSERT_TRUE(pb_encode(&ostream, taz_v1_FilePutResponse_fields, &resp));
+    without.resize(ostream.bytes_written);
+    EXPECT_EQ(frame_payload(Frames()[1]), without);
+}
+
+TEST_F(FileHandlerTest, PutWithSha256CancelledSendsNoConfirmation)
+{
+    const std::string dest = JoinDir("sha_cancel.txt");
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, 8U, 0U, false, true), 64U);
+    DispatchChunk(64U, ToBytes("aaaa"), /*last=*/false);
+    ASSERT_EQ(Frames().size(), 1U);
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_CANCEL, encode_cancel_request(64U),
+                    65U);
+    ASSERT_EQ(Frames().size(), 2U);
+    ExpectCancelled(Frames()[1], true);
+
+    DispatchChunk(64U, ToBytes("bbbb"), /*last=*/true);
+    EXPECT_EQ(Frames().size(), 2U);
+    EXPECT_FALSE(PathExists(dest));
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+
+TEST_F(FileHandlerTest, PutShortWritesKeepDigestAndChecksumRight)
+{
+    const size_t chunk_size = static_cast<size_t>(64U) * 1024U;
+    const std::string content = Alphabet(static_cast<size_t>(200U) * 1024U);
+    const std::string digest =
+        "447a96e4db5a6d4b70038aefbd0483d36e77b25eb32ed598b26de39c82252b15";
+    const ScopedShortWrites short_writes;
+
+    uint32_t stream_id = 67U;
+    for (const bool want_sha256 : {true, false})
+    {
+        const std::string dest =
+            JoinDir(want_sha256 ? "short_sha.txt" : "short_crc.txt");
+        g_short_write_calls.store(0U);
+
+        DispatchRequest(
+            taz_v1_Opcode_OPCODE_FILE_PUT,
+            encode_put_request(dest, content.size(), 0U, false, want_sha256),
+            stream_id);
+        for (size_t sent = 0U; sent < content.size(); sent += chunk_size)
+        {
+            DispatchChunk(stream_id, ToBytes(content.substr(sent, chunk_size)),
+                          /*last=*/sent + chunk_size >= content.size());
+        }
+
+        // An Ack and a confirmation per transfer.
+        ASSERT_EQ(Frames().size(), want_sha256 ? 2U : 4U);
+        ExpectConfirm(Frames().back(), content.size(), content,
+                      want_sha256 ? digest : "");
+        EXPECT_EQ(ReadFileBytes(dest), content);
+        // Far more calls than chunks: the writes really were short.
+        EXPECT_GE(g_short_write_calls.load(), content.size() / kShortWriteMax);
+        ++stream_id;
+    }
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+
+#ifndef _WIN32
+TEST_F(FileHandlerTest, PutWithSha256WriteFailureSendsNoConfirmation)
+{
+    const ScopedSignalIgnore ignore_sigxfsz(SIGXFSZ);
+    const ScopedFsizeLimit fsize_limit(static_cast<rlim_t>(64U) * 1024U);
+
+    const std::string dest = JoinDir("sha_toolarge.txt");
+    const size_t chunk_size = static_cast<size_t>(64U) * 1024U;
+
+    DispatchRequest(taz_v1_Opcode_OPCODE_FILE_PUT,
+                    encode_put_request(dest, chunk_size * 2U, 0U, false, true),
+                    66U);
+    DispatchChunk(66U, std::vector<uint8_t>(chunk_size, 'a'), /*last=*/false);
+    DispatchChunk(66U, std::vector<uint8_t>(chunk_size, 'b'), /*last=*/true);
+
+    ASSERT_EQ(Frames().size(), 2U);
+    EXPECT_EQ(unpack_header(Frames()[1]).type,
+              static_cast<uint8_t>(taz_v1_FrameType_FRAME_TYPE_ERROR));
+    EXPECT_FALSE(PathExists(dest));
+    EXPECT_EQ(ActiveStreamCount(), 0U);
+    EXPECT_EQ(RefCount(), UnrefCount());
+}
+#endif
 
 #ifdef _WIN32
 TEST_F(FileHandlerTest, PutWithReadOnlyPermissionsSetsReadOnlyAttribute)

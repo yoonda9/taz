@@ -63,7 +63,9 @@ Where the API refers to `checksum`, the algorithm is **CRC32C** (Castagnoli poly
 - Hardware-accelerated on x86 (SSE4.2 `CRC32` instruction) and ARMv8 (`CRC32CX`).
 - Sufficient for detecting the corruption modes that matter in a trusted transport (bit flips, truncation).
 
-CRC32C is an integrity check, not an authentication check. If cryptographic verification is ever needed, it will be added as a separate optional field.
+CRC32C is an integrity check, not an authentication check.
+
+A `FILE_PUT` can also return a **SHA-256** of the upload ([§4.1](#41-put-file)), a stronger check for a file that must not be wrong, such as a new daemon binary. It **guards against corruption, not tampering**: the transport is not authenticated, so whoever can alter the bytes can alter the digest. It covers **the bytes as the daemon wrote them, not a read-back** of the file. It is computed **only on request**, because it costs throughput; every upload keeps its CRC32C. The daemon keeps nothing after sending the confirmation.
 
 ## 1. Daemon Control
 
@@ -135,7 +137,7 @@ A fact the daemon cannot obtain is empty, except `machine_arch`, which is `unkno
 
 A Windows compatibility layer applied to `tazd.exe` (compatibility mode, or `__COMPAT_LAYER` in its environment) also changes the version Windows gives the daemon: `os_version` and `os_servicepack` then name the emulated Windows. Do not run the daemon under one.
 
-The current protocol version is 1.1; 1.1 added `host_info`. A daemon older than that leaves it unset (`HasField("host_info")` is false in the Python client), and clients must accept that.
+The current protocol version is 1.2; 1.1 added `host_info`, and 1.2 the optional SHA-256 of a `FILE_PUT` ([§4.1](#41-put-file)). A daemon older than 1.1 leaves `host_info` unset (`HasField("host_info")` is false in the Python client), and clients must accept that.
 
 `min_os_floor` is the floor of the **running** daemon. It is not a key for choosing a payload for the host: use `os_version` and `machine_arch` for that.
 
@@ -415,6 +417,7 @@ Transfer a file from client to daemon.
 | `size`        | uint64 | Total file size in bytes              |
 | `permissions` | uint32 | File permissions (POSIX mode bits)    |
 | `overwrite`   | bool   | Whether to overwrite an existing file |
+| `want_sha256` | bool   | Return the SHA-256 of the upload      |
 
 The initial REQUEST and both subsequent RESPONSE frames use `CONTINUATION = 0` — they are discrete, ordinary request/response frames. `CONTINUATION` is used **only** on the `FILE_CHUNK` sequence: set on every chunk except the last. What holds the transfer together as one logical operation is the shared `stream_id`, not the flag.
 
@@ -434,11 +437,14 @@ message FilePutResponse {
   message Confirmation {
     uint64 bytes_written = 1;
     bytes  checksum      = 2;   // CRC32C of the written file
+    bytes  sha256        = 3;   // SHA-256 of the written bytes, if asked for
   }
 }
 ```
 
 Client receives the two RESPONSEs in order and dispatches on the `phase` discriminator.
+
+`sha256` is 32 bytes when the request set `want_sha256`, and empty otherwise (see [Checksums](#checksums) for what it does and does not guard against). A daemon older than protocol minor 2 ignores the flag and returns no digest, so a client that needs one checks `protocol_minor` first; the Python client raises `NOT_SUPPORTED` before sending anything.
 
 Failure and cancellation semantics — daemon-side error mid-stream, client abort via `CANCEL`, and temp-file-then-rename atomicity — are defined in `protocol.md` §8.4. The daemon rejects the transfer with `INVALID_REQUEST` if the number of bytes received does not equal `size`.
 

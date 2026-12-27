@@ -12,8 +12,9 @@ The suite drives every operation family the daemon advertises through the
 client: PING, VERSION, CAPABILITY, configuration, EXEC (status, output,
 stdin, environment, cwd, timeout, cancel, tree kill), DETACH and tasks,
 PROCESS_LIST, INFO, KILL and MONITOR, file and directory operations (a few
-MiB compared by sha256), LOG, TIMEOUT_SET, the documented error statuses, and
-RUN_AS where the daemon advertises it. RESTART runs only with
+MiB compared by sha256, and the SHA-256 a `FILE_PUT` returns on request),
+LOG, TIMEOUT_SET, the documented error statuses, and RUN_AS where the daemon
+advertises it. RESTART runs only with
 `--remote-restart`, last.
 
 Its expectations come from what the target reports (platform, OS version),

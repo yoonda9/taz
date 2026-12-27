@@ -59,6 +59,22 @@ def test_put_get_multi_mebibyte(
     _round_trip(client, remote, work, tmp_path, os.urandom(3 * MIB + 17))
 
 
+def test_put_sha256(
+    client: TazClient, remote: RemoteTarget, work: str, tmp_path: Path
+) -> None:
+    if remote.protocol_minor < 2:
+        pytest.skip("the target predates protocol 1.2")
+    data = os.urandom(MIB + 17)
+    src = tmp_path / "src.bin"
+    src.write_bytes(data)
+    dst = _sub(remote, work, "blob")
+    result = client.file.put(str(src), dst, sha256=True)
+    assert result.sha256 == hashlib.sha256(data).digest()
+    back = tmp_path / "back.bin"
+    client.file.get(dst, str(back))
+    assert hashlib.sha256(back.read_bytes()).digest() == result.sha256
+
+
 def test_put_existing_without_overwrite(
     client: TazClient, remote: RemoteTarget, work: str, tmp_path: Path
 ) -> None:

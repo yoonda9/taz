@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import enum
+import hashlib
 import os
 import tempfile
 from dataclasses import dataclass
@@ -22,6 +23,9 @@ if TYPE_CHECKING:
     from taz.c3.client import TazClient
 
 _REQUEST_LIMIT = DEFAULT_MAX_PAYLOAD[common_pb2.FRAME_TYPE_REQUEST]
+# The first protocol minor whose daemon honours FilePutRequest.want_sha256.
+_SHA256_PROTOCOL_MINOR = 2
+_SHA256_SIZE = 32
 
 
 def _raise_if_error(frame: Frame) -> None:
@@ -50,10 +54,15 @@ class Kind(enum.IntEnum):
 
 @dataclass(frozen=True, slots=True)
 class FileTransfer:
-    """Result of a ``file.put``/``file.get`` chunked transfer."""
+    """Result of a ``file.put``/``file.get`` chunked transfer.
+
+    ``sha256`` is set only by ``file.put(..., sha256=True)``; it is always
+    None from ``file.get``.
+    """
 
     size: int
     checksum: bytes
+    sha256: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +165,7 @@ class FileNamespace:
         overwrite: bool = False,
         permissions: int = 0o644,
         keepalive: Keepalive | None = None,
+        sha256: bool = False,
     ) -> FileTransfer:
         """Upload ``local_path`` to ``remote_path`` in FILE_CHUNK-sized pieces.
 
@@ -164,6 +174,12 @@ class FileNamespace:
         ``TazError(NOT_SUPPORTED)`` before sending anything. Raises
         ``TazChecksumError`` if the daemon's reported checksum does not match
         the data as sent.
+
+        With ``sha256=True`` the daemon also returns the SHA-256 of the bytes
+        it wrote, which is compared with the data as sent and returned in
+        ``FileTransfer.sha256``. It guards against corruption, not tampering.
+        A daemon older than protocol minor 2 raises
+        ``TazError(NOT_SUPPORTED)`` before anything is sent.
         """
         client = self._client
         kv = keepalive if keepalive is not None else client._keepalive
@@ -173,6 +189,13 @@ class FileNamespace:
                 common_pb2.ERROR_CODE_NOT_SUPPORTED,
                 "daemon accepts no FILE_CHUNK payload",
             )
+        minor = client._conn.capabilities.protocol_minor
+        if sha256 and minor < _SHA256_PROTOCOL_MINOR:
+            raise TazError(
+                common_pb2.ERROR_CODE_NOT_SUPPORTED,
+                f"daemon speaks protocol minor {minor}; SHA-256 of a FILE_PUT"
+                f" needs {_SHA256_PROTOCOL_MINOR}",
+            )
         size = os.stat(local_path).st_size
 
         req = file_pb2.FilePutRequest(
@@ -180,6 +203,7 @@ class FileNamespace:
             size=size,
             permissions=permissions,
             overwrite=overwrite,
+            want_sha256=sha256,
         )
         stream_id = client._conn.send_request(
             common_pb2.OPCODE_FILE_PUT, req.SerializeToString()
@@ -195,6 +219,7 @@ class FileNamespace:
             raise TazProtocolError("FILE_PUT: expected Ack{ready=true}")
 
         crc = 0
+        hasher = hashlib.sha256() if sha256 else None
         sent = 0
         try:
             with open(local_path, "rb") as f:
@@ -215,6 +240,8 @@ class FileNamespace:
                             f" of {size} declared bytes"
                         )
                     crc = google_crc32c.extend(crc, data)
+                    if hasher is not None:
+                        hasher.update(data)
                     client._conn.send_file_chunk(stream_id, data, last=last)
                     if last:
                         break
@@ -239,7 +266,18 @@ class FileNamespace:
         checksum = crc.to_bytes(4, "little")
         if confirm_resp.confirm.checksum != checksum:
             raise TazChecksumError(checksum, confirm_resp.confirm.checksum)
-        return FileTransfer(size=size, checksum=checksum)
+        if hasher is None:
+            return FileTransfer(size=size, checksum=checksum)
+        digest = hasher.digest()
+        reported = confirm_resp.confirm.sha256
+        if len(reported) != _SHA256_SIZE:
+            raise TazProtocolError(
+                f"FILE_PUT: expected a {_SHA256_SIZE}-byte SHA-256, got"
+                f" {len(reported)} bytes"
+            )
+        if reported != digest:
+            raise TazChecksumError(digest, reported)
+        return FileTransfer(size=size, checksum=checksum, sha256=digest)
 
     def get(
         self,

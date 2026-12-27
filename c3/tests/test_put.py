@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import socket
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -29,13 +30,14 @@ _PUT_OPS = [
 def _capability_bytes(
     operations: list[int] | None = None,
     max_payload_sizes: dict[int, int] | None = None,
+    protocol_minor: int = 0,
 ) -> bytes:
     from taz.v1 import daemon_control_pb2
 
     ops = operations if operations is not None else _PUT_OPS
     cap = daemon_control_pb2.CapabilityPayload(
         protocol_major=1,
-        protocol_minor=0,
+        protocol_minor=protocol_minor,
         operations=ops,
     )
     if max_payload_sizes:
@@ -100,10 +102,12 @@ def _ack_bytes(ready: bool = True, stream_id: int = 1) -> bytes:
     )
 
 
-def _confirm_bytes(bytes_written: int, checksum: bytes, stream_id: int = 1) -> bytes:
+def _confirm_bytes(
+    bytes_written: int, checksum: bytes, stream_id: int = 1, sha256: bytes = b""
+) -> bytes:
     resp = file_pb2.FilePutResponse(
         confirm=file_pb2.FilePutResponse.Confirmation(
-            bytes_written=bytes_written, checksum=checksum
+            bytes_written=bytes_written, checksum=checksum, sha256=sha256
         )
     )
     return _response_bytes(
@@ -183,9 +187,14 @@ def _connected_client_with_sock(
     *extra_chunks: bytes,
     operations: list[int] | None = None,
     max_payload_sizes: dict[int, int] | None = None,
+    protocol_minor: int = 0,
 ) -> tuple[TazClient, MagicMock]:
     mock_sock = _mock_sock(
-        _capability_bytes(operations=operations, max_payload_sizes=max_payload_sizes),
+        _capability_bytes(
+            operations=operations,
+            max_payload_sizes=max_payload_sizes,
+            protocol_minor=protocol_minor,
+        ),
         *extra_chunks,
     )
     client = TazClient("127.0.0.1", 5555, keepalive=Keepalive.OFF)
@@ -527,3 +536,143 @@ class TestPut:
         assert spy.call_count == 2
         for call in spy.call_args_list:
             assert call.args[1] is kv
+
+
+def _crc(data: bytes) -> bytes:
+    return google_crc32c.value(data).to_bytes(4, "little")
+
+
+def _sha(data: bytes) -> bytes:
+    return hashlib.sha256(data).digest()
+
+
+# ---------------------------------------------------------------------------
+# put(sha256=True)
+# ---------------------------------------------------------------------------
+
+
+class TestPutSha256:
+    def test_default_request_is_unchanged_and_works_against_minor_0(
+        self, tmp_path: Path
+    ) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        client, mock_sock = _connected_client_with_sock(
+            _ack_bytes(), _confirm_bytes(4, _crc(b"data"))
+        )
+        result = client.file.put(str(local), "/remote/dest")
+        assert result == FileTransfer(size=4, checksum=_crc(b"data"))
+        assert result.sha256 is None
+        four_fields = file_pb2.FilePutRequest(
+            dest="/remote/dest", size=4, permissions=0o644, overwrite=False
+        )
+        assert _sent_frames(mock_sock)[0].payload == four_fields.SerializeToString()
+
+    @pytest.mark.parametrize("wanted", [False, True])
+    def test_request_flag_is_set_only_when_asked(
+        self, tmp_path: Path, wanted: bool
+    ) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        client, mock_sock = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(4, _crc(b"data"), sha256=_sha(b"data")),
+            protocol_minor=2,
+        )
+        client.file.put(str(local), "/remote/dest", sha256=wanted)
+        req = file_pb2.FilePutRequest()
+        req.ParseFromString(_sent_frames(mock_sock)[0].payload)
+        assert req.want_sha256 is wanted
+
+    @pytest.mark.parametrize(
+        ("data", "chunk_limit"),
+        [(b"hello world", None), (b"ABCDEFGHIJ", 4), (b"", None)],
+        ids=["single-chunk", "several-chunks", "zero-bytes"],
+    )
+    def test_matching_digest_is_returned(
+        self, tmp_path: Path, data: bytes, chunk_limit: int | None
+    ) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(data)
+        client, _ = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(len(data), _crc(data), sha256=_sha(data)),
+            max_payload_sizes=(
+                None
+                if chunk_limit is None
+                else {common_pb2.FRAME_TYPE_FILE_CHUNK: chunk_limit}
+            ),
+            protocol_minor=2,
+        )
+        result = client.file.put(str(local), "/remote/dest", sha256=True)
+        assert result == FileTransfer(
+            size=len(data), checksum=_crc(data), sha256=_sha(data)
+        )
+
+    def test_digest_mismatch_raises_checksum_error(self, tmp_path: Path) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        wrong = b"\xff" * 32
+        client, _ = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(4, _crc(b"data"), sha256=wrong),
+            protocol_minor=2,
+        )
+        with pytest.raises(TazChecksumError) as exc_info:
+            client.file.put(str(local), "/remote/dest", sha256=True)
+        assert exc_info.value.expected == _sha(b"data")
+        assert exc_info.value.actual == wrong
+
+    @pytest.mark.parametrize("length", [0, 31, 33], ids=["missing", "short", "long"])
+    def test_missing_or_wrong_length_digest_is_a_protocol_error(
+        self, tmp_path: Path, length: int
+    ) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        reported = (_sha(b"data") + b"\x00")[:length]
+        client, _ = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(4, _crc(b"data"), sha256=reported),
+            protocol_minor=2,
+        )
+        with pytest.raises(TazProtocolError):
+            client.file.put(str(local), "/remote/dest", sha256=True)
+
+    @pytest.mark.parametrize("minor", [0, 1])
+    def test_older_daemon_is_refused_before_anything_is_sent(
+        self, tmp_path: Path, minor: int
+    ) -> None:
+        client, mock_sock = _connected_client_with_sock(
+            _pong_bytes(), protocol_minor=minor
+        )
+        # The local file does not exist: the refusal comes before os.stat.
+        with pytest.raises(TazError) as exc_info:
+            client.file.put(str(tmp_path / "absent"), "/remote/dest", sha256=True)
+        assert exc_info.value.code == common_pb2.ERROR_CODE_NOT_SUPPORTED
+        mock_sock.sendmsg.assert_not_called()
+        mock_sock.sendall.assert_not_called()
+
+        client.ping()
+
+    def test_crc_is_checked_before_the_digest(self, tmp_path: Path) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        client, _ = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(4, b"\xff" * 4, sha256=b"\xff" * 32),
+            protocol_minor=2,
+        )
+        with pytest.raises(TazChecksumError) as exc_info:
+            client.file.put(str(local), "/remote/dest", sha256=True)
+        assert exc_info.value.expected == _crc(b"data")
+
+    def test_unasked_digest_is_ignored(self, tmp_path: Path) -> None:
+        local = tmp_path / "src.bin"
+        local.write_bytes(b"data")
+        client, _ = _connected_client_with_sock(
+            _ack_bytes(),
+            _confirm_bytes(4, _crc(b"data"), sha256=b"\xff" * 32),
+            protocol_minor=2,
+        )
+        result = client.file.put(str(local), "/remote/dest")
+        assert result.sha256 is None
