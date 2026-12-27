@@ -77,6 +77,7 @@ add_executable(
     test_work.cpp
     test_fsutil.cpp
     test_crc32c.cpp
+    test_sha256.cpp
     test_file.cpp
     test_file_transfer.cpp
     test_dir.cpp

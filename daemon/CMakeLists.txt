@@ -328,6 +328,7 @@ add_library(
     src/work.c
     src/fsutil.c
     src/crc32c.c
+    src/sha256.c
     src/dispatch.c
     src/connection.c
     src/run_as.c
