@@ -19,9 +19,9 @@ from typing import NoReturn
 
 import pytest
 from taz.c3 import TazClient, TazError
-from taz.v1 import common_pb2
+from taz.v1 import common_pb2, daemon_control_pb2
 
-from ._target import parse_remote_target
+from ._target import linux_machine_arch, parse_remote_target, windows_machine_arch
 
 HELPERS = (
     "taz_test_echo",
@@ -48,6 +48,11 @@ class RemoteTarget:
     os: str
     os_version: tuple[int, int, int]
     os_text: str
+    protocol_minor: int
+    # None from a daemon older than protocol 1.1.
+    host_info: daemon_control_pb2.HostInfo | None
+    # The hardware arch as the target itself reports it; None if it cannot.
+    machine: str | None
     scratch: str
     sep: str
     helpers: dict[str, str] = field(default_factory=dict)
@@ -74,6 +79,9 @@ class _Probe:
     platform: str
     os_version: tuple[int, int, int]
     os_text: str
+    protocol_minor: int
+    host_info: daemon_control_pb2.HostInfo | None
+    machine: str | None
 
 
 _probes: dict[str, _Probe] = {}
@@ -114,14 +122,22 @@ def _probe(config: pytest.Config) -> _Probe:
         try:
             with TazClient(host, port, timeout=CONNECT_TIMEOUT) as client:
                 client.ping()
-                client.capabilities()
+                cap = client.capabilities()
                 info = client.version()
                 is_windows = info.platform.startswith("windows/")
                 os_version, os_text = _probe_os(client, is_windows)
+                machine = _probe_machine(client, is_windows)
         except (OSError, TazError, RuntimeError) as exc:
             _usage(f"cannot use the tazd at {spec}: {exc}")
         _probes[spec] = _Probe(
-            info.version, info.build, info.platform, os_version, os_text
+            version=info.version,
+            build=info.build,
+            platform=info.platform,
+            os_version=os_version,
+            os_text=os_text,
+            protocol_minor=cap.protocol_minor,
+            host_info=info.host_info if info.HasField("host_info") else None,
+            machine=machine,
         )
     return _probes[spec]
 
@@ -156,6 +172,25 @@ def _probe_os(client: TazClient, is_windows: bool) -> tuple[tuple[int, int, int]
     if m3 is None:
         raise RuntimeError(f"cannot parse osrelease: {text!r}")
     return (int(m3[1]), int(m3[2]), int(m3[3] or 0)), text
+
+
+def _probe_machine(client: TazClient, is_windows: bool) -> str | None:
+    if is_windows:
+        result = client.command.exec(
+            "cmd",
+            args=["/c", "echo %PROCESSOR_ARCHITEW6432%;%PROCESSOR_ARCHITECTURE%"],
+            timeout_ms=30000,
+        )
+        return windows_machine_arch(result.stdout.decode("utf-8", "replace"))
+    with tempfile.TemporaryDirectory(prefix="taz-remote-probe-") as tmp:
+        dst = Path(tmp) / "arch"
+        try:
+            client.file.get("/proc/sys/kernel/arch", str(dst))
+        except TazError as exc:
+            if exc.code != common_pb2.ERROR_CODE_NOT_FOUND:
+                raise
+            return None  # a kernel before 6.1
+        return linux_machine_arch(dst.read_text())
 
 
 def _find_helper(directory: Path, name: str) -> Path:
@@ -245,6 +280,9 @@ def remote(request: pytest.FixtureRequest) -> Iterator[RemoteTarget]:
             os=os_name,
             os_version=probe.os_version,
             os_text=probe.os_text,
+            protocol_minor=probe.protocol_minor,
+            host_info=probe.host_info,
+            machine=probe.machine,
             scratch=scratch,
             sep=sep,
             helpers=helpers,

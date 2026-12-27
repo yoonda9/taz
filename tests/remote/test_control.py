@@ -6,7 +6,7 @@ from collections.abc import Iterator
 
 import pytest
 from taz.c3 import TazClient, TazError
-from taz.v1 import common_pb2
+from taz.v1 import common_pb2, daemon_control_pb2
 
 from .conftest import RemoteTarget
 
@@ -59,6 +59,65 @@ def test_version_reports_os_and_arch(client: TazClient, remote: RemoteTarget) ->
     os_name, _, arch = info.platform.partition("/")
     assert os_name == remote.os
     assert arch in ARCHES
+
+
+@pytest.fixture
+def host_info(remote: RemoteTarget) -> daemon_control_pb2.HostInfo:
+    if remote.protocol_minor < 1:
+        pytest.skip("the target predates protocol 1.1")
+    assert remote.host_info is not None
+    return remote.host_info
+
+
+@pytest.mark.usefixtures("host_info")
+def test_host_info_is_on_both_messages(client: TazClient) -> None:
+    cap = client.capabilities()
+    info = client.version()
+    assert cap.HasField("host_info")
+    assert info.HasField("host_info")
+    assert cap.host_info == info.host_info
+
+
+def test_host_info_agrees_with_platform(
+    host_info: daemon_control_pb2.HostInfo, remote: RemoteTarget
+) -> None:
+    assert host_info.os_family == remote.os
+    assert host_info.process_arch == remote.platform.partition("/")[2]
+    assert host_info.machine_arch in ARCHES
+
+
+def test_host_info_os_version_is_the_targets(
+    host_info: daemon_control_pb2.HostInfo, remote: RemoteTarget
+) -> None:
+    if remote.is_windows:
+        parts = tuple(int(p) for p in host_info.os_version.split("."))
+        assert parts == remote.os_version
+    else:
+        assert host_info.os_version == remote.os_text
+
+
+def test_host_info_machine_is_the_targets(
+    host_info: daemon_control_pb2.HostInfo, remote: RemoteTarget
+) -> None:
+    if remote.machine is None:
+        pytest.skip("the target has no /proc/sys/kernel/arch (Linux before 6.1)")
+    assert host_info.machine_arch == remote.machine
+
+
+def test_host_info_wow64_and_floor(
+    host_info: daemon_control_pb2.HostInfo, remote: RemoteTarget
+) -> None:
+    if not remote.is_windows:
+        assert host_info.wow64 is False
+        assert host_info.min_os_floor == ""
+        return
+    major, minor = (int(p) for p in host_info.min_os_floor.split("."))
+    assert (major, minor) <= remote.os_version[:2]
+    # One direction only: a forced-fallbacks daemon finds no WOW64 lookup,
+    # and it cannot be told apart from here.
+    if host_info.wow64:
+        assert host_info.process_arch == "386"
+        assert host_info.machine_arch != "386"
 
 
 @pytest.mark.parametrize("family", sorted(FAMILIES))
