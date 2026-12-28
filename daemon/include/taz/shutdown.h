@@ -91,6 +91,10 @@ extern "C"
      * taz_work_reset_for_tests(). */
     void taz_shutdown_reset_for_tests(void);
 
+    /* Unit tests only: the server taz_shutdown_bind was last given, NULL
+     * after a reset. */
+    taz_server_t *taz_shutdown_bound_server_for_tests(void);
+
 #ifdef __cplusplus
 }
 #endif

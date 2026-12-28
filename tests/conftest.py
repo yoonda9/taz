@@ -19,7 +19,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 
 import psutil
@@ -349,13 +349,15 @@ class Daemon:
             self.proc.stderr.close()
 
 
-def _launch(binary: Path, env: dict[str, str] | None = None) -> Daemon:
+def _launch(
+    binary: Path, env: dict[str, str] | None = None, args: Sequence[str] = ()
+) -> Daemon:
     # TAZ_DAEMON_WRAPPER (e.g. a Valgrind invocation) is prepended to argv;
     # under a wrapper the daemon is much slower to start and to stop, so
     # timing assertions must scale their deadlines too.
     wrapper_env = os.environ.get("TAZ_DAEMON_WRAPPER")
     wrapper = shlex.split(wrapper_env) if wrapper_env else []
-    argv = [*wrapper, str(binary), "--port", "0"]
+    argv = [*wrapper, str(binary), "--port", "0", *args]
     merged_env = {**os.environ, **env} if env else None
     if sys.platform == "win32":
         proc = subprocess.Popen(

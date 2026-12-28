@@ -14,6 +14,9 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#ifdef _WIN32
+#include <thread>
+#endif
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -625,6 +628,68 @@ TEST(Shutdown, PlatformSignalsReopenAfterCloseOnWindows)
         ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
         ASSERT_EQ(uv_loop_close(&loop), 0);
     }
+}
+
+// The service's stop path: the same wake-up as the console's, asked for by a
+// call from another thread instead of a console control event.
+TEST(Shutdown, RequestStopFromAnotherThreadStopsTheLoopOnWindows)
+{
+    taz_server_t server{};
+    testing::internal::CaptureStdout();
+    ASSERT_EQ(
+        taz_server_start(&server, "127.0.0.1", 0, taz_conn_on_new_connection),
+        0);
+    (void)testing::internal::GetCapturedStdout();
+
+    taz_shutdown_bind(&server);
+    taz_platform_init_stop(&server.loop);
+
+    std::thread other(taz_platform_request_stop);
+    const int ran = uv_run(&server.loop, UV_RUN_DEFAULT);
+    other.join();
+    ASSERT_EQ(ran, 0);
+    EXPECT_EQ(taz_shutdown_mode(), TAZ_SHUTDOWN_STOP);
+
+    EXPECT_EQ(taz_shutdown_finish(&server), 0);
+    // The stop path is closed now, so asking again must send nothing.
+    taz_platform_request_stop();
+
+    taz_work_reset_for_tests();
+    taz_shutdown_reset_for_tests();
+}
+
+TEST(Shutdown, RequestStopWithNoStopPathIsHarmlessOnWindows)
+{
+    uv_loop_t loop{};
+    taz_platform_request_stop();
+    ASSERT_EQ(uv_loop_init(&loop), 0);
+    taz_platform_init_stop(&loop);
+    taz_platform_close_signals();
+    taz_platform_request_stop();
+    ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
+    ASSERT_EQ(uv_loop_close(&loop), 0);
+}
+
+TEST(Shutdown, OnlyTheConsolePathRegistersTheConsoleHandlerOnWindows)
+{
+    // Another row may have registered it in this process.
+    taz_platform_remove_console_handler_for_tests();
+
+    uv_loop_t loop{};
+    ASSERT_EQ(uv_loop_init(&loop), 0);
+    taz_platform_init_stop(&loop);
+    EXPECT_FALSE(taz_platform_console_handler_active());
+    taz_platform_close_signals();
+    ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
+
+    taz_platform_init_signals(&loop);
+    EXPECT_TRUE(taz_platform_console_handler_active());
+    taz_platform_close_signals();
+    ASSERT_EQ(uv_run(&loop, UV_RUN_DEFAULT), 0);
+    ASSERT_EQ(uv_loop_close(&loop), 0);
+
+    taz_platform_remove_console_handler_for_tests();
+    EXPECT_FALSE(taz_platform_console_handler_active());
 }
 
 #endif // _WIN32

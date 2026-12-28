@@ -75,6 +75,8 @@ add_executable(
     test_restart_args.cpp
     test_cmdline.cpp
     test_options.cpp
+    test_service.cpp
+    test_service_win32.cpp
     test_daemon.cpp
     test_work.cpp
     test_fsutil.cpp

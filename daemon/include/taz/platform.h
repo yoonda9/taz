@@ -1,6 +1,10 @@
 #ifndef TAZ_PLATFORM_H
 #define TAZ_PLATFORM_H
 
+#ifdef _WIN32
+#include <stdbool.h>
+#endif
+
 #include <uv.h>
 
 #ifdef __cplusplus
@@ -17,6 +21,26 @@ extern "C"
      *         spawned in a new process group, which starts with CTRL_C
      *         ignored). */
     void taz_platform_init_signals(uv_loop_t *loop);
+
+#ifdef _WIN32
+    /* The half of taz_platform_init_signals that needs no console: open the
+     * handle taz_platform_request_stop wakes the loop through, and register no
+     * console control handler. A service receives CTRL_LOGOFF_EVENT when any
+     * user logs off, so it must not have one. Release and close work as for
+     * taz_platform_init_signals. */
+    void taz_platform_init_stop(uv_loop_t *loop);
+
+    /* Ask the loop for a STOP. Any thread; does nothing before a stop path was
+     * opened and after it was closed. */
+    void taz_platform_request_stop(void);
+
+    /* Whether this process has the console control handler registered. */
+    bool taz_platform_console_handler_active(void);
+
+    /* Test-only: unregister the handler, which outlives the loop that
+     * registered it. */
+    void taz_platform_remove_console_handler_for_tests(void);
+#endif
 
     /* Part of the shutdown walk: uv_unref every handle
      * taz_platform_init_signals opened, so they no longer keep uv_run

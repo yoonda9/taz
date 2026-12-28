@@ -19,7 +19,7 @@ struct Parsed
     int show_usage;
 };
 
-Parsed Parse(std::vector<std::string> args)
+Parsed Parse(std::vector<std::string> args, int service_supported = 0)
 {
     args.insert(args.begin(), "tazd");
     static std::vector<std::string> storage; // options.host points into it
@@ -35,7 +35,7 @@ Parsed Parse(std::vector<std::string> args)
     Parsed p = {};
     taz_options_error_t error = {};
     p.rc = taz_options_parse(static_cast<int>(storage.size()), argv.data(),
-                             &p.options, &error);
+                             service_supported, &p.options, &error);
     if (p.rc != 0)
     {
         p.line = std::string(error.before) + error.argument + error.after;
@@ -136,6 +136,114 @@ TEST(Options, ServiceSpellingsAreUnknownOptions)
         EXPECT_EQ(p.line, "unknown option '" + option + "'");
         EXPECT_EQ(p.show_usage, 1);
     }
+}
+
+TEST(Options, ServiceInstall)
+{
+    Parsed p = Parse({"service", "install", "--port", "7"}, 1);
+    ASSERT_EQ(p.rc, 0) << p.line;
+    EXPECT_EQ(p.options.action, TAZ_OPTIONS_SERVICE_INSTALL);
+    EXPECT_STREQ(p.options.host, "127.0.0.1");
+    EXPECT_EQ(p.options.port, 7);
+
+    p = Parse({"service", "install", "--port", "1", "--host", "::", "--port",
+               "65535"},
+              1);
+    ASSERT_EQ(p.rc, 0) << p.line;
+    EXPECT_STREQ(p.options.host, "::");
+    EXPECT_EQ(p.options.port, 65535);
+}
+
+TEST(Options, ServiceUninstallAndRelaunch)
+{
+    Parsed p = Parse({"service", "uninstall"}, 1);
+    ASSERT_EQ(p.rc, 0) << p.line;
+    EXPECT_EQ(p.options.action, TAZ_OPTIONS_SERVICE_UNINSTALL);
+
+    p = Parse({"service", "relaunch"}, 1);
+    ASSERT_EQ(p.rc, 0) << p.line;
+    EXPECT_EQ(p.options.action, TAZ_OPTIONS_SERVICE_RELAUNCH);
+}
+
+TEST(Options, ServiceRefusals)
+{
+    struct Row
+    {
+        std::vector<std::string> args;
+        std::string line;
+        int show_usage;
+    };
+    const std::vector<Row> rows = {
+        {{"service"}, "service requires a command: install or uninstall", 1},
+        {{"service", "frobnicate"}, "unknown service command 'frobnicate'", 1},
+        {{"service", "--port"}, "unknown service command '--port'", 1},
+        {{"service", "install"}, "service install requires --port", 1},
+        {{"service", "install", "--host", "::1"},
+         "service install requires --port",
+         1},
+        {{"service", "install", "--port"}, "--port requires an argument", 1},
+        {{"service", "install", "--port", "1", "--host"},
+         "--host requires an argument",
+         1},
+        {{"service", "install", "--port", "0"}, "invalid port '0'", 0},
+        {{"service", "install", "--port", ""}, "invalid port ''", 0},
+        {{"service", "install", "--port", "65536"}, "invalid port '65536'", 0},
+        {{"service", "install", "--port", "12x"}, "invalid port '12x'", 0},
+        {{"service", "install", "--port", "1", "--host", "nonsense"},
+         "invalid host 'nonsense'",
+         0},
+        {{"service", "install", "--port", "1", "--host", "localhost"},
+         "invalid host 'localhost'",
+         0},
+        {{"service", "install", "--port", "1", "--host", ""},
+         "invalid host ''",
+         0},
+        {{"service", "install", "--port", "1", "extra"},
+         "unknown option 'extra'",
+         1},
+        {{"service", "install", "--version"}, "unknown option '--version'", 1},
+        {{"service", "uninstall", "--port", "1"}, "unknown option '--port'", 1},
+        {{"service", "relaunch", "x"}, "unknown option 'x'", 1},
+        // Only the first argument can start a service command.
+        {{"--port", "1", "service"}, "unknown option 'service'", 1},
+    };
+    for (const Row &row : rows)
+    {
+        std::string what;
+        for (const auto &a : row.args)
+        {
+            what += "[" + a + "]";
+        }
+        const Parsed p = Parse(row.args, 1);
+        EXPECT_NE(p.rc, 0) << what;
+        if (p.rc != 0)
+        {
+            EXPECT_EQ(p.line, row.line) << what;
+            EXPECT_EQ(p.show_usage, row.show_usage) << what;
+        }
+    }
+}
+
+TEST(Options, ServiceFlagSelectsTheServiceEntryAnywhere)
+{
+    for (const auto &args : std::vector<std::vector<std::string>>{
+             {"--service", "--host", "::1", "--port", "7"},
+             {"--host", "::1", "--service", "--port", "7"},
+             {"--host", "::1", "--port", "7", "--service"}})
+    {
+        const Parsed p = Parse(args, 1);
+        ASSERT_EQ(p.rc, 0) << p.line;
+        EXPECT_EQ(p.options.action, TAZ_OPTIONS_SERVICE_RUN);
+        EXPECT_STREQ(p.options.host, "::1");
+        EXPECT_EQ(p.options.port, 7);
+    }
+    const Parsed p = Parse({"--service"}, 1);
+    ASSERT_EQ(p.rc, 0) << p.line;
+    EXPECT_EQ(p.options.action, TAZ_OPTIONS_SERVICE_RUN);
+    EXPECT_STREQ(p.options.host, "127.0.0.1");
+    EXPECT_EQ(p.options.port, 0);
+    EXPECT_EQ(Parse({"--service", "--version"}, 1).options.action,
+              TAZ_OPTIONS_VERSION);
 }
 
 TEST(Options, VersionReturnsAtOnce)

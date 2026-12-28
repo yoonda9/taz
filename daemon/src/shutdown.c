@@ -166,6 +166,11 @@ int taz_shutdown_finish(taz_server_t *server)
     return rc;
 }
 
+taz_server_t *taz_shutdown_bound_server_for_tests(void)
+{
+    return g_bound_server;
+}
+
 void taz_shutdown_reset_for_tests(void)
 {
     g_mode = TAZ_SHUTDOWN_NONE;

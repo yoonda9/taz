@@ -29,6 +29,11 @@ extern "C"
      * taz_server_start does. */
     void taz_server_default_threadpool(void);
 
+    /* Read host, an IPv4 or IPv6 literal, and port into *address. Names are
+     * not resolved. Returns 0, or a negative libuv error code. */
+    int taz_server_parse_host(const char *host, int port,
+                              struct sockaddr_storage *address);
+
     /* Initialise server, bind to host:port, start listening. host is an IPv4
      * or IPv6 literal ("127.0.0.1", "::1", "0.0.0.0", "::"); names are not
      * resolved. Pass port=0 for an OS-assigned ephemeral port; server->port

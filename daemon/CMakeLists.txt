@@ -308,6 +308,13 @@ if(WIN32)
     set(TAZ_RUN_AS_WIN32_SRC src/platform/run_as_win32.c)
 endif()
 
+# The Windows service module behind taz/service_win32.h: Windows-only, in
+# taz_core so test_service_win32.cpp can link it.
+set(TAZ_SERVICE_WIN32_SRC "")
+if(WIN32)
+    set(TAZ_SERVICE_WIN32_SRC src/platform/service_win32.c)
+endif()
+
 add_library(
     taz_core STATIC
     src/frame.c
@@ -326,6 +333,7 @@ add_library(
     src/restart_args.c
     src/cmdline.c
     src/options.c
+    src/service.c
     src/daemon.c
     src/work.c
     src/fsutil.c
@@ -354,6 +362,7 @@ add_library(
     ${TAZ_PROCESS_SRC}
     ${TAZ_PLATFORM_SRC}
     ${TAZ_RUN_AS_WIN32_SRC}
+    ${TAZ_SERVICE_WIN32_SRC}
     ${TAZ_WIN32_COMPAT_SRC}
     ${CMAKE_CURRENT_BINARY_DIR}/build_info.c)
 target_include_directories(taz_core PUBLIC include)

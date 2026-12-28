@@ -11,37 +11,49 @@
 static uv_async_t g_stop_async;
 
 /* Set by taz_platform_close_signals, on the loop thread, before it closes
- * g_stop_async. g_stop_lock covers both the flag and the handler's
- * uv_async_send: checking the flag and then sending is not atomic on its
- * own, and a control event's thread that read 0 just before the close
- * would otherwise send to a closing handle (a libuv assert) or, after
- * uv_loop_close, to a dead completion port (uv_fatal_error).
+ * g_stop_async. g_stop_lock covers both the flag and
+ * taz_platform_request_stop's uv_async_send: checking the flag and then
+ * sending is not atomic on its own, and another thread that read 0 just
+ * before the close would otherwise send to a closing handle (a libuv assert)
+ * or, after uv_loop_close, to a dead completion port (uv_fatal_error).
  *
  * A critical section because Windows XP has no SRW locks.
- * taz_platform_init_signals initializes it before registering the handler,
- * and nothing deletes it: the handler stays registered and may still run
- * after taz_platform_close_signals. */
+ * taz_platform_init_stop initializes it before anything can ask for a stop,
+ * and nothing deletes it: the console handler stays registered and may still
+ * run after taz_platform_close_signals. */
 static int g_stopping = 0;
 static CRITICAL_SECTION g_stop_lock;
-static int g_stop_lock_ready = 0; /* Loop thread only. */
+static int g_stop_lock_ready = 0; /* Written by the loop thread only. */
 
-/* 1 from taz_platform_init_signals until taz_platform_close_signals. A
+/* 1 from taz_platform_init_stop until taz_platform_close_signals. A
  * unit test may drive taz_server_shutdown (and so
- * taz_platform_release_signals/close_signals) on a loop that never called
- * taz_platform_init_signals; g_stop_async is then still a zero-initialized
- * static, and uv_close on a handle uv_async_init never touched is
- * undefined. Loop thread only. */
+ * taz_platform_release_signals/close_signals) on a loop that never opened a
+ * stop path; g_stop_async is then still a zero-initialized static, and
+ * uv_close on a handle uv_async_init never touched is undefined. Loop thread
+ * only. */
 static int g_initialized = 0;
 
-static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
+/* Registrations of console_ctrl_handler, which nothing but a test removes. */
+static int g_console_handlers = 0;
+
+void taz_platform_request_stop(void)
 {
-    (void)ctrl_type;
+    if (!g_stop_lock_ready)
+    {
+        return;
+    }
     EnterCriticalSection(&g_stop_lock);
     if (!g_stopping)
     {
         (void)uv_async_send(&g_stop_async);
     }
     LeaveCriticalSection(&g_stop_lock);
+}
+
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type)
+{
+    (void)ctrl_type;
+    taz_platform_request_stop();
     return TRUE;
 }
 
@@ -51,7 +63,7 @@ static void on_stop_async(uv_async_t *handle)
     taz_shutdown_request(TAZ_SHUTDOWN_STOP);
 }
 
-void taz_platform_init_signals(uv_loop_t *loop)
+void taz_platform_init_stop(uv_loop_t *loop)
 {
     (void)uv_async_init(loop, &g_stop_async, on_stop_async);
     if (!g_stop_lock_ready)
@@ -62,11 +74,33 @@ void taz_platform_init_signals(uv_loop_t *loop)
     EnterCriticalSection(&g_stop_lock);
     g_stopping = 0;
     LeaveCriticalSection(&g_stop_lock);
+    g_initialized = 1;
+}
+
+void taz_platform_init_signals(uv_loop_t *loop)
+{
+    taz_platform_init_stop(loop);
     /* A process created with CREATE_NEW_PROCESS_GROUP (as a RESTART
      * successor is) starts with CTRL_C ignored; the daemon handles it. */
     (void)SetConsoleCtrlHandler(NULL, FALSE);
-    (void)SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
-    g_initialized = 1;
+    if (SetConsoleCtrlHandler(console_ctrl_handler, TRUE))
+    {
+        g_console_handlers++;
+    }
+}
+
+bool taz_platform_console_handler_active(void)
+{
+    return g_console_handlers > 0;
+}
+
+void taz_platform_remove_console_handler_for_tests(void)
+{
+    while (g_console_handlers > 0 &&
+           SetConsoleCtrlHandler(console_ctrl_handler, FALSE))
+    {
+        g_console_handlers--;
+    }
 }
 
 void taz_platform_release_signals(void)

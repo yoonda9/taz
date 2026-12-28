@@ -26,7 +26,8 @@ void taz_server_default_threadpool(void)
 
 /* An IPv4 or IPv6 literal. No name lookup: resolvers are NSS-backed on glibc
  * and break the static build (design §9.1). */
-static int parse_host(const char *host, int port, struct sockaddr_storage *addr)
+int taz_server_parse_host(const char *host, int port,
+                          struct sockaddr_storage *addr)
 {
     (void)memset(addr, 0, sizeof(*addr));
     if (uv_ip4_addr(host, port, (struct sockaddr_in *)addr) == 0)
@@ -78,7 +79,7 @@ int taz_server_start(taz_server_t *server, const char *host, int port,
         return rc;
     }
 
-    rc = parse_host(host, port, &bind_addr);
+    rc = taz_server_parse_host(host, port, &bind_addr);
     if (rc != 0)
     {
         (void)uv_loop_close(&server->loop);

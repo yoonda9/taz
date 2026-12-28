@@ -423,6 +423,124 @@ def test_pe_os_version_reads_the_optional_header(
     assert _pe_os_version(path) == f"{major}.{minor}"
 
 
+def _service_query() -> tuple[int, str]:
+    """What the service manager says about a ``tazd`` service."""
+    result = subprocess.run(
+        ["sc.exe", "query", "tazd"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    return result.returncode, result.stdout
+
+
+def _run_tazd(binary: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(binary), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+
+
+class TestServiceCommandLine:
+    """The service command line, as far as it goes without a service manager:
+    nothing here may register or touch a service."""
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    @pytest.mark.parametrize(
+        ("args", "line"),
+        [
+            (("install",), "error: service install requires --port"),
+            (("install", "--port", "0"), "error: invalid port '0'"),
+            (
+                ("install", "--port", "5555", "--host", "nonsense"),
+                "error: invalid host 'nonsense'",
+            ),
+            (("frobnicate",), "error: unknown service command 'frobnicate'"),
+            ((), "error: service requires a command: install or uninstall"),
+        ],
+        ids=["no-port", "port-0", "bad-host", "unknown-command", "no-command"],
+    )
+    def test_refused_command_leaves_the_service_manager_alone(
+        self, daemon_binary: Path, args: tuple[str, ...], line: str
+    ) -> None:
+        before = _service_query()
+        result = _run_tazd(daemon_binary, "service", *args)
+        assert result.returncode == 1
+        assert result.stderr.splitlines()[0] == line
+        assert _service_query() == before
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    def test_service_option_from_a_console_serves_as_a_console_program(
+        self, daemon_binary: Path
+    ) -> None:
+        daemon = _launch(daemon_binary, args=("--service",))
+        try:
+            with TazClient("127.0.0.1", daemon.port, timeout=10) as client:
+                client.ping()
+        finally:
+            daemon.stop()
+        _check_exit(daemon)
+        assert (
+            "note: not started by the service control manager; "
+            "running as a console program"
+        ) in daemon.stderr.splitlines()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+    def test_serves_and_runs_commands_without_standard_handles(
+        self, daemon_binary: Path
+    ) -> None:
+        if sys.platform != "win32":
+            return
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        proc = subprocess.Popen(
+            [str(daemon_binary), "--port", str(port)],
+            creationflags=subprocess.DETACHED_PROCESS,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    client = TazClient("127.0.0.1", port, timeout=10)
+                    client.connect()
+                    break
+                except OSError:
+                    assert proc.poll() is None, f"tazd exited {proc.returncode}"
+                    assert time.monotonic() < deadline, "tazd never listened"
+                    time.sleep(0.1)
+            try:
+                result = client.command.exec(PY, args=_py("print('hello')"))
+            finally:
+                client.close()
+            assert result.exit_code == 0
+            assert _normalize(result.stdout) == b"hello\n"
+        finally:
+            # No console to signal it through.
+            proc.kill()
+            proc.wait(timeout=10)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows has both")
+    @pytest.mark.parametrize(
+        ("args", "option"),
+        [
+            (("service", "install", "--port", "5555"), "service"),
+            (("--service",), "--service"),
+        ],
+        ids=["service", "--service"],
+    )
+    def test_service_words_are_unknown_off_windows(
+        self, daemon_binary: Path, args: tuple[str, ...], option: str
+    ) -> None:
+        result = _run_tazd(daemon_binary, *args)
+        assert result.returncode == 1
+        assert result.stderr.splitlines()[0] == f"error: unknown option '{option}'"
+
+
 class TestVersion:
     @pytest.mark.valgrind
     def test_version_matches_project_version(self, taz_client: TazClient) -> None:
