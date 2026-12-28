@@ -21,7 +21,7 @@ import tarfile
 import time
 import urllib.error
 from collections.abc import Callable, Sequence
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePath, PureWindowsPath
 from types import ModuleType
 from typing import Any
 
@@ -2562,6 +2562,130 @@ def test_skipped_rows() -> None:
     assert dev.skipped_rows(
         "<testsuite><testcase name='x'><skipped/></testcase></testsuite>"
     ) == ["::x"]
+
+
+LANE_ROOT = PureWindowsPath(r"C:\taz")
+
+
+@pytest.mark.parametrize(
+    ("binary_path", "inside"),
+    [
+        (r'"C:\taz\daemon\build\tazd.exe" --service --port 1', True),
+        (r'"C:\taz\a b\tazd.exe" --service', True),
+        (r"C:\taz\daemon\tazd.exe --service", True),
+        (r'"c:\TAZ\Daemon\tazd.exe"', True),
+        (r'"D:\taz\daemon\tazd.exe"', False),
+        (r'"C:\taz-scratch\tazd.exe" --service', False),
+        (r'"C:\taz\..\Program Files\TAZ\tazd.exe"', False),
+        (r'"C:\Program Files\TAZ\tazd.exe" --log C:\taz\log', False),
+        ("", False),
+    ],
+)
+def test_service_binary_in_checkout(binary_path: str, inside: bool) -> None:
+    assert dev.service_binary_in_checkout(binary_path, LANE_ROOT) is inside
+
+
+class _FakeSc:
+    """sc.exe over one ``tazd`` service that stops and goes when asked."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        binary_path: str | None,
+        *,
+        stuck: bool = False,
+    ) -> None:
+        self.binary_path = binary_path
+        self.stuck = stuck
+        self.state = 4
+        self.calls: list[str] = []
+        monkeypatch.setattr(dev, "_sc", self)
+        monkeypatch.setattr(dev, "SYSTEM_LANE_SERVICE_WAIT", 0.05)
+
+    def __call__(self, *args: str) -> subprocess.CompletedProcess[str]:
+        self.calls.append(args[0])
+        code, out = 0, ""
+        if self.binary_path is None:
+            code = 1060
+        elif args[0] == "qc":
+            out = (
+                "        TYPE               : 10  WIN32_OWN_PROCESS\n"
+                f"        BINARY_PATH_NAME   : {self.binary_path}\n"
+            )
+        elif args[0] == "query":
+            out = f"        STATE              : {self.state}  WHATEVER\n"
+        elif args[0] == "stop" and not self.stuck:
+            self.state = 1
+        elif args[0] == "delete" and not self.stuck:
+            self.binary_path = None
+        return subprocess.CompletedProcess(args, code, out, "")
+
+
+def test_no_leftover_service_is_silent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sc = _FakeSc(monkeypatch, None)
+    dev.remove_leftover_service(LANE_ROOT)
+    assert sc.calls == ["qc"]
+    assert capsys.readouterr().out == ""
+
+
+def test_leftover_service_from_the_checkout_is_stopped_and_deleted(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = r'"C:\taz\daemon\build\tazd.exe" --service --port 1'
+    sc = _FakeSc(monkeypatch, path)
+    dev.remove_leftover_service(LANE_ROOT)
+    assert [c for c in sc.calls if c in ("stop", "delete")] == ["stop", "delete"]
+    assert sc.binary_path is None
+    assert capsys.readouterr().out == f"removed the leftover tazd service: {path}\n"
+
+
+def test_service_from_elsewhere_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = r'"C:\Program Files\TAZ\tazd.exe" --service --port 1'
+    sc = _FakeSc(monkeypatch, path)
+    dev.remove_leftover_service(LANE_ROOT)
+    assert sc.calls == ["qc"]
+    out = capsys.readouterr().out
+    assert path in out
+    assert out.count("\n") == 1
+
+
+def test_leftover_service_that_stays_fails_the_lane(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _FakeSc(monkeypatch, r'"C:\taz\tazd.exe" --service', stuck=True)
+    with pytest.raises(SystemExit, match="still exists"):
+        dev.remove_leftover_service(LANE_ROOT)
+
+
+@pytest.mark.parametrize(("windows", "removed"), [(True, [dev.ROOT]), (False, [])])
+def test_remove_leftover_service_command(
+    monkeypatch: pytest.MonkeyPatch, windows: bool, removed: list[Path]
+) -> None:
+    calls: list[PurePath] = []
+    monkeypatch.setattr(dev, "IS_WINDOWS", windows)
+    monkeypatch.setattr(dev, "remove_leftover_service", calls.append)
+    dev.main(["remove-leftover-service"])
+    assert calls == removed
+
+
+def test_justfile_removes_the_leftover_service_before_the_system_lane_builds() -> None:
+    # A running service holds the tazd.exe the build has to relink. The recipe
+    # is Windows-only, so just cannot plan it here.
+    text = (dev.ROOT / "justfile").read_text(encoding="utf-8")
+    assert re.search(
+        r"^test-py-system \*args: _remove-leftover-service \(build preset\)$",
+        text,
+        re.MULTILINE,
+    )
+    assert re.search(
+        r"^_remove-leftover-service:\n +\{\{ dev \}\} remove-leftover-service$",
+        text,
+        re.MULTILINE,
+    )
 
 
 @pytest.mark.skipif(os.name == "nt", reason="asserts the off-Windows refusal")

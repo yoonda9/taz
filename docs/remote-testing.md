@@ -52,8 +52,57 @@ A forced-legacy build is not tested in remote mode.
 
    On 8 / 2012 and later, PowerShell's `New-NetFirewallRule` does the same.
 
-The daemon must outlive the session that starts it. Old targets usually have
-no ssh server, so start it at the target's console in one of these ways:
+The daemon must outlive the session that starts it. On Windows, install it as
+a service; where that is not possible, use one of the [other
+ways](#without-a-service).
+
+> **Security.** The protocol has no authentication, and the service runs as
+> LocalSystem, so **whoever can reach the port controls the machine.** On
+> anything but loopback, use it only on a trusted, isolated network. Install it
+> from a directory that only administrators can write (`%ProgramFiles%\TAZ`),
+> because whoever can replace the exe becomes SYSTEM.
+
+### As a Windows service (recommended)
+
+From an elevated prompt, with `tazd.exe` already copied to
+`%ProgramFiles%\TAZ`:
+
+```bat
+"%ProgramFiles%\TAZ\tazd.exe" service install --port 5555 --host 0.0.0.0
+net start tazd
+```
+
+`--port` is required (1 to 65535), since a service has no console to announce
+a chosen port on. `--host` defaults to `127.0.0.1`. `install` only registers:
+it does not start the service, copy the exe or open the firewall (step 4), and
+it refuses if a `tazd` service already exists. `net stop tazd` stops it, and
+this removes it, stopping it first if it runs:
+
+```bat
+"%ProgramFiles%\TAZ\tazd.exe" service uninstall
+```
+
+The service is named `tazd` (display name `TAZ Test Agent Daemon`), starts at
+boot without a login and runs as LocalSystem. A logoff does not stop it. The
+service control manager restarts it 1 s after its process first dies, 5 s
+after the second time and 30 s after every later one; the count starts again
+after a day. From Vista on, a failed start (the port is taken, say) counts as
+such a failure too; before Vista the service then stays stopped. `sc query
+tazd` shows the state and, after a failed start, the Windows error.
+
+A `RESTART` request stops the service and starts it again, so the process id
+changes and the port stays the installed one.
+
+The working directory is `%SystemRoot%\System32`, so relative paths in requests
+resolve there. A 32-bit `tazd` on 64-bit Windows gets `SysWOW64` under that
+name.
+
+The service has been run on Windows Server 2025 only.
+
+### Without a service
+
+Old targets usually have no ssh server, so start the daemon at the target's
+console in one of these ways:
 
 - **Any release**, from an open console window, for as long as nobody logs
   off:

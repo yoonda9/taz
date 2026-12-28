@@ -55,7 +55,10 @@ Subcommands:
     valgrind --build-dir DIR   run the C unit tests under Valgrind memcheck
     valgrind-py --daemon PATH   run the marked Valgrind integration subset (pytest)
     test-py-system [--daemon PATH] [--timeout S] [PYTEST ARGS...]   Windows: run the
-                         RUN_AS rows with pytest as SYSTEM (one-shot scheduled task)
+                         RUN_AS and Windows service rows with pytest as SYSTEM
+                         (one-shot scheduled task)
+    remove-leftover-service   Windows: delete a tazd service that runs a binary of
+                         this checkout
     test-remote-local TAZD [PYTEST ARGS...]   run tests/remote against TAZD started
                          on loopback, with its build tree's helpers
     test-remote-container [PRESET] [PYTEST ARGS...]   run tests/remote against the
@@ -96,6 +99,7 @@ import hashlib
 import http.client
 import io
 import json
+import ntpath
 import os
 import platform
 import re
@@ -3920,6 +3924,10 @@ SYSTEM_LANE_TASK = "taz-test-py-system"
 SYSTEM_LANE_USER = "taz-runas"
 SYSTEM_LANE_DIR = ROOT / "out" / "test-py-system"
 SYSTEM_LANE_TIMEOUT = 900
+# The Windows service the lane's rows install, and how long a leftover one may
+# take to stop or to disappear.
+SYSTEM_LANE_SERVICE = "tazd"
+SYSTEM_LANE_SERVICE_WAIT = 60.0
 _PASSWORD_CLASSES = (
     "abcdefghijklmnopqrstuvwxyz",
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
@@ -4342,6 +4350,74 @@ def _wait_for_lane(
         time.sleep(1)
 
 
+def _sc(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sc.exe", *args], capture_output=True, text=True, check=False
+    )
+
+
+def service_binary_in_checkout(binary_path: str, root: PurePath) -> bool:
+    """Whether a service's command line runs an executable under ``root``."""
+    if binary_path.startswith('"'):
+        exe = binary_path[1:].partition('"')[0]
+    else:
+        exe = binary_path.partition(" ")[0]
+    if not exe:
+        return False
+    # Windows paths compare without regard to case; ".." is resolved first.
+    return PureWindowsPath(ntpath.normpath(exe)).is_relative_to(
+        PureWindowsPath(str(root))
+    )
+
+
+def _wait_for_service(done: Callable[[subprocess.CompletedProcess[str]], bool]) -> bool:
+    """Query the lane's service until ``done`` accepts the answer."""
+    deadline = time.monotonic() + SYSTEM_LANE_SERVICE_WAIT
+    while not done(_sc("query", SYSTEM_LANE_SERVICE)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def remove_leftover_service(root: PurePath) -> None:
+    """Delete a ``tazd`` service an aborted run left, only if it runs a binary
+    of this checkout; any other one belongs to somebody and stays."""
+    # 1060: there is no such service. The number is sc.exe's buffer size.
+    config = _sc("qc", SYSTEM_LANE_SERVICE, "8192")
+    if config.returncode == 1060:
+        return
+    if config.returncode != 0:
+        sys.exit(f"error: sc qc {SYSTEM_LANE_SERVICE} failed: {config.stdout.strip()}")
+    match = re.search(r"BINARY_PATH_NAME\s*:\s*(.*)", config.stdout)
+    binary_path = match.group(1).strip() if match else ""
+    if not service_binary_in_checkout(binary_path, root):
+        print(
+            f"a {SYSTEM_LANE_SERVICE} service from outside this checkout is"
+            f" installed and stays; its rows will fail: {binary_path}",
+            flush=True,
+        )
+        return
+    # A stop is refused when the service is not running; the state is what counts.
+    _sc("stop", SYSTEM_LANE_SERVICE)
+    _wait_for_service(
+        lambda r: (
+            r.returncode != 0 or re.search(r"STATE\s*:\s*1\b", r.stdout) is not None
+        )
+    )
+    _sc("delete", SYSTEM_LANE_SERVICE)
+    if not _wait_for_service(lambda r: r.returncode == 1060):
+        sys.exit(f"error: the leftover {SYSTEM_LANE_SERVICE} service still exists")
+    print(f"removed the leftover {SYSTEM_LANE_SERVICE} service: {binary_path}")
+
+
+def cmd_remove_leftover_service() -> None:
+    """Runs before `just test-py-system` builds: a running leftover holds the
+    tazd.exe that the build has to replace."""
+    if IS_WINDOWS:
+        remove_leftover_service(ROOT)
+
+
 def cmd_test_py_system(
     daemon: Path | None, timeout: int, pytest_args: list[str]
 ) -> None:
@@ -4365,6 +4441,8 @@ def cmd_test_py_system(
     _schtasks("/End", "/TN", SYSTEM_LANE_TASK)
     _schtasks("/Delete", "/TN", SYSTEM_LANE_TASK, "/F")
     _kill_lane_tree(pid_file)
+    # A leftover service holds files open too.
+    remove_leftover_service(ROOT)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     (out_dir / "tmp").mkdir(parents=True)
@@ -6645,6 +6723,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("preset")
     p.add_argument("--libuv", nargs="+", default=list(TEST_PREBUILT_LIBUV_DEFAULT))
     p.add_argument("--timeout", type=int, default=SYSTEM_LANE_TIMEOUT)
+    sub.add_parser("remove-leftover-service")
     p = sub.add_parser("test-c-guard")
     p.add_argument("preset")
     p = sub.add_parser("release-bundle")
@@ -6756,6 +6835,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 libuv=parse_libuv_variants(args.libuv),
                 timeout=args.timeout,
             )
+        case "remove-leftover-service":
+            cmd_remove_leftover_service()
         case "test-c-guard":
             cmd_test_c_guard(args.preset)
         case "smoke-prebuilt":

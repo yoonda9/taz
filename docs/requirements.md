@@ -16,7 +16,7 @@ TAZ is defined as a **protocol and API specification** such that both the daemon
 
 1. **Simplicity** — Fewer moving parts over maximum flexibility. The protocol and implementations should be straightforward to understand, implement, and debug.
 2. **Portability** — The protocol must be implementable on full-OS platforms (Linux, macOS, Windows) and have a clear path to constrained environments (RTOS, bare-metal).
-3. **No security mechanisms** — TAZ operates in trusted test environments. Authentication, encryption, and authorization are out of scope.
+3. **No security mechanisms** — TAZ operates in trusted test environments. Authentication, encryption, and authorization are out of scope. A daemon installed as a Windows service runs as LocalSystem, so whoever can reach its port controls the machine.
 4. **Schema-first** — The protocol is the contract. Implementations are interchangeable as long as they speak the protocol correctly.
 
 ## 3. Daemon Requirements
@@ -28,6 +28,7 @@ TAZ is defined as a **protocol and API specification** such that both the daemon
 - No runtime dependencies beyond the platform's C standard library, C runtime, and libuv
 - Must be deployable as a single statically-linked binary with no shared library dependencies on the test host
 - Must be stable and reliable under sustained operation
+- On Windows it can also run as a service (`tazd service install`), started at boot as LocalSystem; everywhere else it is a console program
 - Must handle asynchronous tasking (multiple concurrent tasks)
 
 ### 3.2 Portability

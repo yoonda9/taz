@@ -308,6 +308,7 @@ def test_cmd_run_copies_after_the_push_and_before_the_recipe(
         return run
 
     monkeypatch.setattr(win, "push_head", step("push"))
+    monkeypatch.setattr(win, "remove_vm_leftover_service", step("remove"))
     puts: list[Any] = []
 
     def put(*args: Any) -> int:
@@ -325,7 +326,7 @@ def test_cmd_run_copies_after_the_push_and_before_the_recipe(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert win.cmd_run(_cfg(tmp_path), ["smoke-prebuilt", PRESET], PRESET) == 0
-    assert order == ["push", "put", "recipe"]
+    assert order == ["push", "remove", "put", "recipe"]
     # smoke-prebuilt runs only tazd: no libuv runner is copied.
     assert puts == [()]
 
@@ -404,6 +405,7 @@ def test_cmd_run_stops_at_a_failed_push_or_copy(
         raise AssertionError("the recipe must not run against a stale tree")
 
     monkeypatch.setattr(win, "push_head", push)
+    monkeypatch.setattr(win, "remove_vm_leftover_service", lambda *_a: 0)
     monkeypatch.setattr(win, "put_build_tree", put)
     monkeypatch.setattr(subprocess, "run", recipe)
     code = win.cmd_run(_cfg(tmp_path), ["smoke-prebuilt", PRESET], PRESET)
@@ -425,3 +427,39 @@ def test_cmd_run_without_with_build_never_copies(
         subprocess, "run", lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0)
     )
     assert win.cmd_run(_cfg(tmp_path), ["test"]) == 0
+
+
+@pytest.mark.parametrize(("answer", "code"), [("", 0), (None, 1)])
+def test_remove_vm_leftover_service_runs_the_recipe_in_the_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answer: str | None,
+    code: int,
+) -> None:
+    commands: list[str] = []
+
+    def fake_ssh(_cfg: Any, _ip: str, command: str, **_k: Any) -> str | None:
+        commands.append(command)
+        return answer
+
+    monkeypatch.setattr(win, "ssh", fake_ssh)
+    assert win.remove_vm_leftover_service(_cfg(tmp_path), "10.0.0.7") == code
+    [command] = commands
+    assert command.startswith(f"Set-Location {win.REMOTE_REPO}; ")
+    assert "just _remove-leftover-service" in command
+
+
+def test_cmd_run_does_not_copy_over_a_service_it_could_not_check(
+    build_root: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _make_tree(build_root)
+    monkeypatch.setattr(win, "cmd_up", lambda _c: "10.0.0.7")
+    monkeypatch.setattr(win, "push_head", lambda *_a: 0)
+    monkeypatch.setattr(win, "remove_vm_leftover_service", lambda *_a: 1)
+
+    def boom(*_a: Any, **_k: Any) -> int:
+        raise AssertionError("no copy, no recipe")
+
+    monkeypatch.setattr(win, "put_build_tree", boom)
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert win.cmd_run(_cfg(tmp_path), ["smoke-prebuilt", PRESET], PRESET) == 1

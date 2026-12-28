@@ -897,7 +897,7 @@ _UNPRIVILEGED_ONLY = pytest.mark.skipif(
 
 _SYSTEM_ONLY = pytest.mark.skipif(
     not _DAEMON_IS_SYSTEM,
-    reason="RUN_AS's Windows rows need a daemon started as SYSTEM; "
+    reason="the Windows RUN_AS and service rows need SYSTEM; "
     "`just test-py-system` runs them",
 )
 
@@ -4364,3 +4364,414 @@ class TestErrorFrames:
             )
         assert exc_info.value.code == common_pb2.ERROR_CODE_INVALID_REQUEST
         assert taz_client.config_get(keys=["log.level"]) == {"log.level": "INFO"}
+
+
+_SERVICE = "tazd"
+
+
+def _sc(*args: str) -> str:
+    result = subprocess.run(
+        ["sc.exe", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"sc {' '.join(args)}: {result.stdout}"
+    return result.stdout
+
+
+def _service_info() -> dict[str, Any] | None:
+    """The service manager's record of ``tazd``, or None if there is none."""
+    if sys.platform != "win32":
+        raise AssertionError("Windows only")
+    try:
+        return dict(psutil.win_service_get(_SERVICE).as_dict())
+    except psutil.NoSuchProcess:
+        return None
+
+
+def _wait_service_status(status: str, timeout: float = 30.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        info = _service_info()
+        assert info is not None, "the service is gone"
+        if info["status"] == status:
+            return info
+        assert time.monotonic() < deadline, f"wanted {status}, is {info['status']}"
+        time.sleep(0.1)
+
+
+def _free_loopback_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    return port
+
+
+@dataclasses.dataclass
+class _Service:
+    """The service one row installs from the daemon under test."""
+
+    binary: Path
+    port: int
+    pids: set[int] = dataclasses.field(default_factory=set)
+
+    def install(self, port: int | None = None) -> subprocess.CompletedProcess[str]:
+        port = self.port if port is None else port
+        return _run_tazd(self.binary, "service", "install", "--port", str(port))
+
+    def uninstall(self) -> subprocess.CompletedProcess[str]:
+        return _run_tazd(self.binary, "service", "uninstall")
+
+    def start(self) -> int:
+        """Start it as an operator does; its process id once RUNNING, by
+        which time it listens."""
+        _sc("start", _SERVICE)
+        pid: int = _wait_service_status("running")["pid"]
+        self.pids.add(pid)
+        return pid
+
+    def stop(self) -> None:
+        _sc("stop", _SERVICE)
+        _wait_service_status("stopped")
+
+    def client(self) -> TazClient:
+        return TazClient("127.0.0.1", self.port, timeout=10)
+
+    def wait_new_process(self, old: int) -> int:
+        """The process id once the service is RUNNING in another process."""
+        deadline = time.monotonic() + 30
+        while True:
+            info = _service_info()
+            assert info is not None, "the service is gone"
+            if info["status"] == "running" and info["pid"] != old:
+                pid: int = info["pid"]
+                self.pids.add(pid)
+                return pid
+            assert time.monotonic() < deadline, f"no new process: {info}"
+            time.sleep(0.1)
+
+    def processes(self) -> list[psutil.Process]:
+        """Every process of the daemon under test that names this port."""
+        wanted = os.path.normcase(self.binary)
+        return [
+            process
+            for process in psutil.process_iter(["exe", "cmdline"])
+            if os.path.normcase(process.info["exe"] or "") == wanted
+            and str(self.port) in (process.info["cmdline"] or [])
+        ]
+
+    def remove(self) -> None:
+        """Leave no service and no process of it, whatever the row did."""
+        # A step that hangs or has nothing left to do must not end the cleanup.
+        if _service_info() is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                self.uninstall()
+        if _service_info() is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(
+                    ["sc.exe", "delete", _SERVICE],  # noqa: S607
+                    capture_output=True,
+                    check=False,
+                    timeout=60,
+                )
+        # A row that failed may not have seen every process the manager or
+        # the helper started.
+        for pid in self.pids | {process.pid for process in self.processes()}:
+            if not _wait_process_gone(pid):
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    psutil.Process(pid).kill()
+        deadline = time.monotonic() + 30
+        while _service_info() is not None:
+            assert time.monotonic() < deadline, "the tazd service was left behind"
+            time.sleep(0.1)
+
+
+@pytest.mark.parametrize("failing", ["uninstall", "kill"])
+def test_service_cleanup_goes_through_every_step(
+    monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    # The finalizer of the SCM rows, here over a service manager that is not.
+    installed = [True]
+    done: list[str] = []
+
+    def uninstall(_self: _Service) -> subprocess.CompletedProcess[str]:
+        if failing == "uninstall":
+            raise subprocess.TimeoutExpired("tazd", 60)
+        return subprocess.CompletedProcess([], 1)
+
+    def sc_delete(args: list[str], **_k: Any) -> subprocess.CompletedProcess[str]:
+        done.append(args[1])
+        installed[0] = False
+        return subprocess.CompletedProcess(args, 0)
+
+    class Survivor:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+
+        def kill(self) -> None:
+            done.append(f"kill {self.pid}")
+            if failing == "kill":
+                raise psutil.NoSuchProcess(self.pid)
+
+    module = sys.modules[__name__]
+    monkeypatch.setattr(_Service, "uninstall", uninstall)
+    monkeypatch.setattr(module, "_service_info", lambda: {} if installed[0] else None)
+    monkeypatch.setattr(module, "_wait_process_gone", lambda _pid: False)
+    monkeypatch.setattr(subprocess, "run", sc_delete)
+    monkeypatch.setattr(psutil, "Process", Survivor)
+    monkeypatch.setattr(_Service, "processes", lambda _self: [Survivor(9)])
+    _Service(Path("tazd"), 1, {7, 8}).remove()
+    assert sorted(done) == ["delete", "kill 7", "kill 8", "kill 9"]
+
+
+@pytest.fixture
+def scm_service(daemon_binary: Path) -> Generator[_Service, None, None]:
+    """A free port and the binary to install; the service is removed after."""
+    existing = _service_info()
+    # Not a skip: a tazd service somebody else installed must not be touched,
+    # and the lane must say that nothing here ran.
+    assert existing is None, (
+        f"a tazd service is already installed: {existing['binpath']}"
+    )
+    service = _Service(daemon_binary, _free_loopback_port())
+    try:
+        yield service
+    finally:
+        service.remove()
+
+
+def _installed(service: _Service) -> None:
+    result = service.install()
+    assert result.returncode == 0, result.stderr
+
+
+def _stays_stopped(seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        info = _service_info()
+        assert info is not None
+        assert info["status"] == "stopped", f"the service came back: {info}"
+        time.sleep(0.1)
+
+
+def _relaunch_helpers(binary: Path) -> list[int]:
+    wanted = os.path.normcase(binary)
+    return [
+        process.pid
+        for process in psutil.process_iter(["exe", "cmdline"])
+        if os.path.normcase(process.info["exe"] or "") == wanted
+        and (process.info["cmdline"] or [])[1:] == ["service", "relaunch"]
+    ]
+
+
+@pytest.mark.system
+@_SYSTEM_ONLY
+class TestWindowsService:
+    """tazd as a service of the real service manager, on loopback."""
+
+    def test_lifecycle(self, scm_service: _Service) -> None:
+        _installed(scm_service)
+        assert _wait_service_status("stopped")["pid"] is None
+
+        pid = scm_service.start()
+        with scm_service.client() as client:
+            client.ping()
+            assert client.version().version == _project_version()
+
+        scm_service.stop()
+        assert _wait_process_gone(pid)
+        result = scm_service.uninstall()
+        assert result.returncode == 0, result.stderr
+        assert _service_info() is None
+
+    def test_registered_configuration(
+        self, scm_service: _Service, daemon_forced_fallbacks: bool
+    ) -> None:
+        _installed(scm_service)
+
+        info = _service_info()
+        assert info is not None
+        line = (
+            f'"{scm_service.binary}" --service --host 127.0.0.1'
+            f" --port {scm_service.port}"
+        )
+        assert os.path.normcase(info["binpath"]) == os.path.normcase(line)
+        assert info["display_name"] == "TAZ Test Agent Daemon"
+        assert info["description"] == (
+            "Test Agent Zero: runs tests on this machine for remote clients."
+        )
+        assert info["start_type"] == "automatic"
+        assert info["username"] == "LocalSystem"
+
+        # The buffer sizes: sc.exe's default is too small for a long path.
+        config = _sc("qc", _SERVICE, "8192")
+        assert re.search(r"TYPE\s*:\s*10\s+WIN32_OWN_PROCESS\s*$", config, re.M)
+        assert re.search(r"DEPENDENCIES\s*:\s*Tcpip\s*$", config, re.M)
+
+        failure = _sc("qfailure", _SERVICE, "8192")
+        assert re.search(r"RESET_PERIOD \(in seconds\)\s*:\s*86400\b", failure)
+        assert re.findall(r"(\w+) -- Delay = (\d+) milliseconds", failure) == [
+            ("RESTART", "1000"),
+            ("RESTART", "5000"),
+            ("RESTART", "30000"),
+        ]
+        # A forced-fallbacks daemon poses as Windows XP, which has no flag
+        # for a stop with an error code, so it never asks for it.
+        flag = _sc("qfailureflag", _SERVICE)
+        assert re.findall(r"TRUE|FALSE", flag) == [
+            "FALSE" if daemon_forced_fallbacks else "TRUE"
+        ]
+
+    def test_exec_runs_as_system(self, scm_service: _Service) -> None:
+        _installed(scm_service)
+        scm_service.start()
+
+        with scm_service.client() as client:
+            who = client.command.exec(_WHOAMI)
+            assert who.exit_code == 0
+            assert who.stdout.decode().strip().lower() == "nt authority\\system"
+            warned = client.command.exec(
+                PY, args=_py("import sys; sys.stderr.write('to stderr')")
+            )
+            assert warned.exit_code == 0
+            assert warned.stderr == b"to stderr"
+            ops = set(client.capabilities().operations)
+            assert common_pb2.OPCODE_RUN_AS in ops
+
+    def test_second_install_is_refused_and_changes_nothing(
+        self, scm_service: _Service
+    ) -> None:
+        _installed(scm_service)
+        before = _service_info()
+        assert before is not None
+
+        result = scm_service.install(port=_free_loopback_port())
+
+        assert result.returncode == 1
+        assert "already installed" in result.stderr
+        after = _service_info()
+        assert after is not None
+        assert after["binpath"] == before["binpath"]
+        assert after["binpath"].endswith(f" --port {scm_service.port}")
+
+    def test_restart_comes_back_in_a_new_process(self, scm_service: _Service) -> None:
+        _installed(scm_service)
+        # Without failure actions only the daemon's own helper can bring it
+        # back; a daemon that just died would otherwise pass here too.
+        _sc("failure", _SERVICE, "reset=", "0", "actions=", "")
+        old = scm_service.start()
+
+        with scm_service.client() as client:
+            client.restart()
+
+        pid = scm_service.wait_new_process(old)
+        assert _wait_process_gone(old)
+        with scm_service.client() as client:
+            assert client.version().version == _project_version()
+        # The helper that started the service again ends by itself.
+        for helper in _relaunch_helpers(scm_service.binary):
+            assert _wait_process_gone(helper), f"helper {helper} still runs"
+        assert [process.pid for process in scm_service.processes()] == [pid]
+
+    @pytest.mark.parametrize("during", ["delay", "drain"])
+    def test_stop_during_a_restart_stays_stopped(
+        self, scm_service: _Service, tmp_path: Path, during: str
+    ) -> None:
+        # "delay": the RESTART is accepted and not yet due. "drain": it is
+        # shutting down, held for a second by a client that reads nothing.
+        _installed(scm_service)
+        pid = scm_service.start()
+        delay_ms = 3000 if during == "delay" else 100
+
+        with scm_service.client() as reader, scm_service.client() as restarter:
+            if during == "drain":
+                _flood_unread_file_gets(reader, tmp_path)
+            _send_restart_and_read_ack(restarter, delay_ms)
+            if during == "drain":
+                # The daemon closes an idle connection as the drain begins.
+                sock = restarter._conn._sock
+                assert sock is not None
+                sock.settimeout(10)
+                with contextlib.suppress(ConnectionError):
+                    while sock.recv(4096):
+                        pass
+            # The service manager takes a stop only from a RUNNING service.
+            scm_service.stop()
+
+        assert _wait_process_gone(pid)
+        # Longer than the delay, the drain and the helper's start together.
+        _stays_stopped(delay_ms / 1000 + 3)
+        assert scm_service.processes() == []
+
+    def test_a_killed_daemon_is_started_again(self, scm_service: _Service) -> None:
+        _installed(scm_service)
+        old = scm_service.start()
+
+        psutil.Process(old).kill()
+
+        scm_service.wait_new_process(old)
+        with scm_service.client() as client:
+            client.ping()
+
+    def test_port_in_use_fails_the_start(
+        self, scm_service: _Service, daemon_forced_fallbacks: bool
+    ) -> None:
+        # The failure actions retry a stop with an error code only where the
+        # flag for that exists. A forced-fallbacks daemon poses as Windows XP,
+        # which has none, so there the service stays stopped.
+        _installed(scm_service)
+        with socket.socket() as holder:
+            if sys.platform == "win32":
+                holder.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            holder.bind(("127.0.0.1", scm_service.port))
+            holder.listen()
+
+            _sc("start", _SERVICE)
+            _wait_service_status("stopped")
+            query = _sc("query", _SERVICE)
+            assert re.search(r"WIN32_EXIT_CODE\s*:\s*10048\b", query), query
+
+        if daemon_forced_fallbacks:
+            _stays_stopped(3)
+        else:
+            pid: int = _wait_service_status("running")["pid"]
+            scm_service.pids.add(pid)
+            with scm_service.client() as client:
+                client.ping()
+
+    def test_stop_ends_a_running_command_and_its_children(
+        self, scm_service: _Service, tmp_path: Path
+    ) -> None:
+        _installed(scm_service)
+        service_pid = scm_service.start()
+        pid_file = tmp_path / "pids.txt"
+        part = tmp_path / "pids.part"
+        snippet = (
+            "import os, subprocess, sys, time\n"
+            "child = subprocess.Popen("
+            "[sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"with open(r'{part}', 'w') as f:\n"
+            "    f.write(f'{os.getpid()} {child.pid}')\n"
+            f"os.replace(r'{part}', r'{pid_file}')\n"
+            "time.sleep(60)\n"
+        )
+        req = command_pb2.CommandExecRequest(command=PY, args=_py(snippet))
+
+        with scm_service.client() as client:
+            client._conn.send_request(
+                common_pb2.OPCODE_COMMAND_EXEC, req.SerializeToString()
+            )
+            deadline = time.monotonic() + 10
+            while not pid_file.exists():
+                assert time.monotonic() < deadline, "the command never started"
+                time.sleep(0.05)
+            pids = {int(pid) for pid in pid_file.read_text().split()}
+            tree = psutil.Process(service_pid).children(recursive=True)
+            pids |= {process.pid for process in tree}
+
+            scm_service.stop()
+
+        for pid in {service_pid, *pids}:
+            assert _wait_process_gone(pid), f"pid {pid} outlived the service"

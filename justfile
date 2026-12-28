@@ -209,11 +209,18 @@ test-valgrind preset=preset: (build preset)
 test-py-valgrind preset=preset: (build preset)
     {{ dev }} valgrind-py --daemon daemon/build/{{ preset }}/tazd
 
-# Run the RUN_AS integration rows with pytest as SYSTEM (creates the taz-runas
-# test account; extra args go to pytest)
+# Run the RUN_AS and Windows service integration rows with pytest as SYSTEM
+# (creates the taz-runas test account; extra args go to pytest)
 [windows]
-test-py-system *args: (build preset)
+test-py-system *args: _remove-leftover-service (build preset)
     {{ dev }} test-py-system {{ args }}
+
+# Removes a tazd service an aborted run left from this checkout, before a build
+# or a copy has to replace the binary it runs
+[windows]
+[private]
+_remove-leftover-service:
+    {{ dev }} remove-leftover-service
 
 # Run each libFuzzer harness from its seed corpus for [seconds] seconds
 [unix]

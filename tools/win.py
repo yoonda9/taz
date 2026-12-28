@@ -377,6 +377,25 @@ def put_build_tree(cfg: Config, ip: str, preset: str, libuv: Sequence[str]) -> i
     return 0
 
 
+def remote_command(recipe: str, *, first: str = "") -> str:
+    """A PowerShell command that runs `just RECIPE` in the VM's checkout, after
+    the statement `first`."""
+    exports = "; ".join(f"$env:{k}={ps_quote(v)}" for k, v in REMOTE_ENV.items())
+    return (
+        f"Set-Location {REMOTE_REPO}; {exports}; "
+        f"{first}just {recipe}; exit $LASTEXITCODE"
+    )
+
+
+def remove_vm_leftover_service(cfg: Config, ip: str) -> int:
+    """A tazd service left running from C:\\taz holds its tazd.exe open, which
+    would fail the copy over it."""
+    if ssh(cfg, ip, remote_command("_remove-leftover-service")) is None:
+        print("error: could not check the VM for a leftover service", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_run(cfg: Config, args: Sequence[str], with_build: str | None = None) -> int:
     libuv = with_build_libuv(args)
     if with_build and (why := build_tree_problem(with_build, libuv)):
@@ -385,14 +404,14 @@ def cmd_run(cfg: Config, args: Sequence[str], with_build: str | None = None) -> 
     ip = cmd_up(cfg)
     if code := push_head(cfg, ip):
         return code
-    if with_build and (code := put_build_tree(cfg, ip, with_build, libuv)):
+    if with_build and (
+        code := remove_vm_leftover_service(cfg, ip)
+        or put_build_tree(cfg, ip, with_build, libuv)
+    ):
         return code
-    exports = "; ".join(f"$env:{k}={ps_quote(v)}" for k, v in REMOTE_ENV.items())
-    recipe = " ".join(ps_quote(a) for a in args)
-    command = (
-        f"Set-Location {REMOTE_REPO}; {exports}; "
-        "git submodule update --init --recursive -q; "
-        f"just {recipe}; exit $LASTEXITCODE"
+    command = remote_command(
+        " ".join(ps_quote(a) for a in args),
+        first="git submodule update --init --recursive -q; ",
     )
     return subprocess.run(
         ["ssh", *ssh_options(cfg), "-o", "BatchMode=yes", f"{cfg.user}@{ip}", command],

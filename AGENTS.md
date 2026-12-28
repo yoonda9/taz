@@ -204,10 +204,16 @@ test-remote-container [preset]` (Linux, docker) runs it against the preset's
 - `just test-sanitizers` — ASan+UBSan, TSan (Linux); ASan (Windows)
 - `just test-valgrind` — Valgrind memcheck
 - `just test-py-valgrind` — the marked Valgrind integration subset (Linux only)
-- `just test-py-system` — Windows only: the RUN_AS integration rows (`-m system`)
-  with pytest running as SYSTEM through a one-shot scheduled task; creates (or
-  repairs) the local account `taz-runas` (random password, never stored) and
-  leaves it in place; a privileged row that skips fails the lane under `CI=1`.
+- `just test-py-system` — Windows only: the RUN_AS and Windows service
+  integration rows (`-m system`) with pytest running as SYSTEM through a
+  one-shot scheduled task; creates (or repairs) the local account `taz-runas`
+  (random password, never stored) and leaves it in place; a privileged row that
+  skips fails the lane under `CI=1`. The service rows install, drive and remove
+  a real `tazd` service on 127.0.0.1. Before it builds, the lane (like `just
+win --with-build` before it copies) removes a leftover `tazd` service that
+  runs a binary of this checkout; other builds do not, so a running leftover
+  fails their link. A `tazd` service from anywhere else is left alone, and the
+  service rows fail naming its path.
   Extra arguments go to pytest; a stuck or abandoned run's process tree is
   killed. `just preset=windows-release test-py-system --daemon
 daemon/build/windows-release/tazd.exe` runs it against the static binary
@@ -264,8 +270,8 @@ GitHub Actions (`.github/workflows/ci.yml`). One job per toolchain: Linux GCC
 (build, test, lint, ASan, TSan, Valgrind, static analysis, coverage), Linux
 Clang, Linux release (musl static `tazd`), Windows MSVC (build, test, lint),
 Windows ASan + static analysis, and Windows release (static `tazd.exe`).
-The Windows MSVC job also runs `just test-py-system`, the RUN_AS rows as
-SYSTEM (CI sets `CI=1`, so a privileged row that skips fails it).
+The Windows MSVC job also runs `just test-py-system`, the RUN_AS and Windows
+service rows as SYSTEM (CI sets `CI=1`, so a privileged row that skips fails it).
 Every check is a `just` recipe and runs even when an earlier one fails, unless
 it needs the build or dependency step that failed. The Conan package cache is
 restored only on an exact key match

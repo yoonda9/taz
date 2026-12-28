@@ -206,6 +206,8 @@ The daemon MUST fully write the response (including a `shutdown(SHUT_WR)` and dr
 
 Restarting terminates every detached task (§5.4) along with its process tree; task state does not survive a restart.
 
+A daemon installed as a Windows service does not re-execute itself: the service control manager stops it and starts it again, so the process id changes and the port is the installed one. A service stop requested while the restart is delayed or draining wins, and the service stays stopped. A stop sent after the drain has ended is either refused or followed by the start.
+
 ### 1.7 Update
 
 Replace the daemon binary with a new version. The client uploads the new binary via `FILE_PUT` (§4.1) first — the checksum returned by `FILE_PUT` is authoritative — then issues this command to swap and restart.
