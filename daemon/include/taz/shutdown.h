@@ -27,8 +27,8 @@ extern "C"
      * reintroduced uv_stop. */
 #define TAZ_SHUTDOWN_STALL_LOG_MS 5000U
 
-    /* Bind the server taz_shutdown_request's walk runs against. main calls
-     * this once, before uv_run. Tests that call taz_server_shutdown
+    /* Bind the server taz_shutdown_request's walk runs against. taz_daemon_run
+     * calls this once, before uv_run. Tests that call taz_server_shutdown
      * directly on their own server never need this - it only matters to
      * taz_shutdown_request. */
     void taz_shutdown_bind(taz_server_t *server);
@@ -42,6 +42,13 @@ extern "C"
      * Safe to call from a signal/console-ctrl handler running on the loop
      * thread. */
     void taz_shutdown_request(taz_shutdown_mode_t mode);
+
+    /* Have observer called on the loop thread with the mode of the first
+     * request, before the walk starts, and again when a STOP overrides a
+     * RESTART. NULL forgets it. */
+    void taz_shutdown_set_observer(void (*observer)(void *arg,
+                                                    taz_shutdown_mode_t mode),
+                                   void *arg);
 
     /* The mode shutdown was requested in (STOP once any STOP arrived,
      * otherwise RESTART), or TAZ_SHUTDOWN_NONE before any request. */
@@ -76,11 +83,11 @@ extern "C"
     int taz_shutdown_finish(taz_server_t *server);
 
     /* Unit tests only: forget every static the module above keeps
-     * (mode/in_progress, the bound server, the walk's own idempotence
-     * guard) so the next test starts from TAZ_SHUTDOWN_NONE. Callers that
-     * exercised taz_server_shutdown must already have closed its deadline
-     * timer via taz_shutdown_finish; this never touches a handle or loop
-     * itself. Does not reset work.c's own sticky flag - pair with
+     * (mode/in_progress, the bound server, the observer, the walk's own
+     * idempotence guard) so the next test starts from TAZ_SHUTDOWN_NONE.
+     * Callers that exercised taz_server_shutdown must already have closed its
+     * deadline timer via taz_shutdown_finish; this never touches a handle or
+     * loop itself. Does not reset work.c's own sticky flag - pair with
      * taz_work_reset_for_tests(). */
     void taz_shutdown_reset_for_tests(void);
 

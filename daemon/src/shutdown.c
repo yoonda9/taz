@@ -13,6 +13,8 @@
  * STOP overrides RESTART. */
 static taz_shutdown_mode_t g_mode = TAZ_SHUTDOWN_NONE;
 static taz_server_t *g_bound_server = NULL;
+static void (*g_observer)(void *, taz_shutdown_mode_t) = NULL;
+static void *g_observer_arg = NULL;
 
 /* taz_server_shutdown's own idempotence guard, independent of g_mode: a
  * test may call it directly, more than once, without ever going through
@@ -69,6 +71,22 @@ void taz_shutdown_bind(taz_server_t *server)
     g_bound_server = server;
 }
 
+void taz_shutdown_set_observer(void (*observer)(void *arg,
+                                                taz_shutdown_mode_t mode),
+                               void *arg)
+{
+    g_observer = observer;
+    g_observer_arg = arg;
+}
+
+static void notify_observer(void)
+{
+    if (g_observer != NULL)
+    {
+        g_observer(g_observer_arg, g_mode);
+    }
+}
+
 void taz_server_shutdown(taz_server_t *server)
 {
     if (g_walk_done)
@@ -101,14 +119,16 @@ void taz_shutdown_request(taz_shutdown_mode_t mode)
     {
         /* A stop asked for while a restart is already draining means the
          * daemon must not come back: the walk is already running, so only
-         * what main does once the loop returns changes. */
-        if (mode == TAZ_SHUTDOWN_STOP)
+         * what happens once the loop returns changes. */
+        if (mode == TAZ_SHUTDOWN_STOP && g_mode != TAZ_SHUTDOWN_STOP)
         {
             g_mode = TAZ_SHUTDOWN_STOP;
+            notify_observer();
         }
         return;
     }
     g_mode = mode;
+    notify_observer();
     if (g_bound_server != NULL)
     {
         taz_server_shutdown(g_bound_server);
@@ -150,6 +170,8 @@ void taz_shutdown_reset_for_tests(void)
 {
     g_mode = TAZ_SHUTDOWN_NONE;
     g_bound_server = NULL;
+    g_observer = NULL;
+    g_observer_arg = NULL;
     g_walk_done = 0;
     g_force_closed = 0;
 }

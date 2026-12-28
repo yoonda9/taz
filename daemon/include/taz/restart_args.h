@@ -35,7 +35,7 @@ extern "C"
      * uv_exepath reads /proc/self/exe, which names a binary that has since
      * been replaced on disk (installed or renamed over) "<path> (deleted)";
      * the path itself then holds the new binary, which is what a restart
-     * should run. main applies this on Linux only. */
+     * should run. Applied on Linux only. */
     void taz_restart_exepath_strip_deleted(char *exepath);
 
 #ifdef __cplusplus

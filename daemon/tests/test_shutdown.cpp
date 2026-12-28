@@ -461,6 +461,54 @@ TEST(Shutdown, StopOverridesARestartButNotTheReverse)
 }
 
 // ---------------------------------------------------------------------------
+// The observer hears the first request and a STOP that overrides a RESTART,
+// nothing else, and a reset forgets it.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+void RecordMode(void *ctx, taz_shutdown_mode_t mode)
+{
+    static_cast<std::vector<taz_shutdown_mode_t> *>(ctx)->push_back(mode);
+}
+
+} // namespace
+
+TEST(Shutdown, ObserverHearsTheFirstRequestAndAnOverridingStop)
+{
+    std::vector<taz_shutdown_mode_t> heard;
+    taz_shutdown_set_observer(RecordMode, &heard);
+
+    taz_shutdown_request(TAZ_SHUTDOWN_RESTART);
+    taz_shutdown_request(TAZ_SHUTDOWN_RESTART);
+    taz_shutdown_request(TAZ_SHUTDOWN_STOP);
+    taz_shutdown_request(TAZ_SHUTDOWN_STOP);
+    taz_shutdown_request(TAZ_SHUTDOWN_RESTART);
+
+    EXPECT_EQ(heard, (std::vector<taz_shutdown_mode_t>{TAZ_SHUTDOWN_RESTART,
+                                                       TAZ_SHUTDOWN_STOP}));
+
+    taz_shutdown_reset_for_tests();
+}
+
+TEST(Shutdown, ObserverHearsAFirstStopOnceAndIsForgottenByAReset)
+{
+    std::vector<taz_shutdown_mode_t> heard;
+    taz_shutdown_set_observer(RecordMode, &heard);
+
+    taz_shutdown_request(TAZ_SHUTDOWN_STOP);
+    taz_shutdown_request(TAZ_SHUTDOWN_STOP);
+    EXPECT_EQ(heard, (std::vector<taz_shutdown_mode_t>{TAZ_SHUTDOWN_STOP}));
+
+    taz_shutdown_reset_for_tests();
+    taz_shutdown_request(TAZ_SHUTDOWN_STOP);
+    EXPECT_EQ(heard.size(), 1U);
+
+    taz_shutdown_reset_for_tests();
+}
+
+// ---------------------------------------------------------------------------
 // A real SIGTERM delivered through taz_platform_init_signals reaches
 // taz_shutdown_request via on_signal exactly like a live tazd, and uv_run
 // returns on its own with the loop clean. The walk only unrefs the signal

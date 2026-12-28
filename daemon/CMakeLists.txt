@@ -325,6 +325,8 @@ add_library(
     src/shutdown.c
     src/restart_args.c
     src/cmdline.c
+    src/options.c
+    src/daemon.c
     src/work.c
     src/fsutil.c
     src/crc32c.c
